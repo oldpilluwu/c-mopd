@@ -1,3 +1,17 @@
+# C-MOPD
+
+Train two GDPO specialists and compare four ways of assigning them to one student on eight colocated H200s. The [GPU pod guide](cmopd/README.md) covers setup, W&B tracking, private Hugging Face teacher exports and all 13 sequential runs.
+
+```bash
+bash cmopd/pod/setup.sh
+bash cmopd/pod/train.sh smoke
+bash cmopd/pod/train.sh study
+```
+
+Use pod secrets named `WANDB_API_KEY` and `HF_TOKEN`, or enter them at the hidden prompts. The study uploads the two final teacher exports to private repositories in the authenticated Hugging Face account.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/_static/verl-logo-dark.svg">

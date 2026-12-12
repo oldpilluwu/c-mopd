@@ -1769,12 +1769,23 @@ class PPOTrainer(ABC):
     def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the advantage of the batch."""
         fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob"]
+        gdpo = self.config.algorithm.adv_estimator == "gdpo"
+        if gdpo:
+            fields.append("extra_fields")
         if self.use_critic:
             fields.append("values")
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
         response_mask = data["response_mask"]
+        if gdpo:
+            # AgentLoopWorkerTQ stores per-reward components inside each trajectory.
+            extras = data.pop("extra_fields").tolist()
         data = DataProto(batch=data.to_padded_tensor())
+        if gdpo:
+            for key in self.config.algorithm.gdpo_reward_keys:
+                scores = np.asarray([row["reward_extra_info"][key] for row in extras], dtype=np.float32)
+                data.non_tensor_batch[key] = scores
+                metrics[f"reward/{key}"] = float(scores.mean())
         data.batch["token_level_scores"] = data.batch["rm_scores"]
         data.non_tensor_batch["uid"] = np.array(data.batch.pop("uid").tolist(), dtype=object)
 
@@ -1891,6 +1902,8 @@ class PPOTrainer(ABC):
             "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
+        if self.config.actor_rollout_ref.actor.get("cmopd"):
+            extra_info["cmopd_iteration"] = self.global_steps - 1
         batch.extra_info.update(extra_info)
 
         output: TensorDict = self.actor_rollout_wg.update_actor(batch)

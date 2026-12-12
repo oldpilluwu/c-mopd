@@ -326,6 +326,16 @@ class TrainingWorker(Worker, DistProfilerExtension):
             total_num_iterations = data.shape[0] // mini_batch_size_per_gpu * epochs
 
             for batch_idx, mini_batch_td in enumerate(dataloader):
+                if hasattr(self.loss_fn, "assign_teachers"):
+                    iteration = tu.get_non_tensor_data(data, "cmopd_iteration", None)
+                    if iteration is None:
+                        raise ValueError("Colocated OPD requires the synchronous v1 trainer iteration")
+                    self.loss_fn.assign_teachers(
+                        mini_batch_td,
+                        update=iteration * total_num_iterations + batch_idx,
+                        rank=self.engine.get_data_parallel_rank(),
+                        world_size=self.engine.get_data_parallel_size(),
+                    )
                 # add global token num
                 if "input_ids" in mini_batch_td:
                     global_token_num = mini_batch_td["input_ids"].offsets().diff().tolist()  # (total_nnz,)
@@ -696,6 +706,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.loss_fn = partial(ppo_loss, config=actor_config)
             self.actor = self.actor_worker_cls(config=actor_training_config)
             self.actor.reset()
+            if getattr(actor_config, "cmopd", None):
+                from cmopd.worker import ColocatedLoss
+
+                if self.distillation_enabled or actor_config.strategy not in ("fsdp", "fsdp2"):
+                    raise ValueError("Colocated OPD requires FSDP and distillation.enabled=False")
+                self.loss_fn = ColocatedLoss(actor_config, self.loss_fn, get_device_name())
             self.actor.set_loss_fn(self.loss_fn)
             vllm_engine_kwargs = (self.config.rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
             # vLLM accepts hyphenated option names as well.

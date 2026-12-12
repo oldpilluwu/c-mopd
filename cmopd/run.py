@@ -1,0 +1,221 @@
+"""Plan by default. Use --execute inside the pinned verl training environment."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from urllib.request import urlopen
+
+from .experiments import EXPERIMENTS, RUNS
+from .publish import hub_client, training_env, upload_teacher
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLRL = "https://raw.githubusercontent.com/qiancheng0/ToolRL/8cee13ec0ca72f0461da372a93a6fd8140dbb840/dataset/rlla_4k"
+HASHES = {
+    "train": "f2e728ad4a379550887711870db5f97154a0ecc45efbe5d43db8a99dc3b9e1c8",
+    "test": "f7f300ebe755fd04985c83e18097d5a94a08619d72809fe06128ed3f00da7554",
+}
+
+
+def prepare(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    for split, digest in HASHES.items():
+        file = directory / f"{split}.parquet"
+        if file.exists():
+            payload = file.read_bytes()
+        else:
+            with urlopen(f"{TOOLRL}/{file.name}", timeout=90) as response:
+                payload = response.read()
+        if hashlib.sha256(payload).hexdigest() != digest:
+            raise ValueError(f"Unexpected ToolRL data at {file}. Use a fresh data directory.")
+        if not file.exists():
+            file.write_bytes(payload)
+
+
+def export_path(root, name, steps):
+    return root / name / f"global_step_{steps}" / "actor" / "huggingface"
+
+
+def verify_export(path):
+    index = json.loads((path / "model.safetensors.index.json").read_text())
+    shards = set(index["weight_map"].values())
+    if not shards or not (path / "config.json").is_file() or not all((path / s).is_file() for s in shards):
+        raise RuntimeError(f"Incomplete HF export in {path}")
+
+
+def overrides(run, args):
+    batch = 8 if args.smoke else args.batch
+    seed = args.seed
+    out = args.root / run.name
+    model = "actor_rollout_ref.model"
+    actor = "actor_rollout_ref.actor"
+    rollout = "actor_rollout_ref.rollout"
+    opts = {
+        "algorithm.adv_estimator": "gdpo",
+        "+algorithm.gdpo_reward_keys": ["accuracy_reward", "format_reward"],
+        "+algorithm.gdpo_reward_weights": list(run.weights),
+        "algorithm.use_kl_in_reward": False,
+        "distillation.enabled": False,
+        "data.train_files": [str(args.data / "train.parquet")],
+        "data.val_files": [str(args.data / "test.parquet")],
+        "data.train_batch_size": batch,
+        "data.seed": seed,
+        "data.max_prompt_length": 8192,
+        "data.max_response_length": 128 if args.smoke else 1024,
+        "data.filter_overlong_prompts": True,
+        "data.truncation": "error",
+        f"{model}.path": "Qwen/Qwen2.5-1.5B-Instruct",
+        f"{model}.use_fused_kernels": False,
+        f"{model}.enable_gradient_checkpointing": True,
+        f"{model}.use_remove_padding": True,
+        f"{actor}.strategy": "fsdp",
+        f"{actor}.ppo_mini_batch_size": batch,
+        f"{actor}.ppo_epochs": 1,
+        f"{actor}.optim.lr": 1e-6,
+        f"{actor}.fsdp_config.seed": seed,
+        f"{actor}.data_loader_seed": seed,
+        f"{actor}.ppo_max_token_len_per_gpu": 10240,
+        f"{actor}.use_dynamic_bsz": True,
+        f"{actor}.use_kl_loss": False,
+        f"{actor}.loss_agg_mode": "token-mean",
+        f"{actor}.checkpoint.save_contents": ["model", "optimizer", "extra", "hf_model"],
+        f"{actor}.checkpoint.load_contents": ["model", "optimizer", "extra"],
+        f"{rollout}.name": "vllm",
+        f"{rollout}.tensor_model_parallel_size": 1,
+        f"{rollout}.gpu_memory_utilization": 0.35,
+        f"{rollout}.n": 8,
+        f"{rollout}.temperature": 1.0,
+        f"{rollout}.top_p": 1.0,
+        f"{rollout}.seed": seed,
+        f"{rollout}.log_prob_max_token_len_per_gpu": 10240,
+        f"{rollout}.val_kwargs.do_sample": False,
+        f"{rollout}.val_kwargs.temperature": 0.0,
+        f"{rollout}.val_kwargs.top_p": 1.0,
+        f"{rollout}.val_kwargs.n": 1,
+        "reward.reward_manager.name": "gdpo",
+        "reward.custom_reward_function.path": str(ROOT / "cmopd/rlla.py"),
+        "reward.custom_reward_function.name": "compute_score",
+        "trainer.project_name": os.getenv("WANDB_PROJECT", "cmopd") if args.wandb else "cmopd",
+        "trainer.experiment_name": run.name,
+        "trainer.default_local_dir": str(out),
+        "trainer.logger": ["console", "file", "wandb"] if args.wandb else ["console", "file"],
+        "trainer.nnodes": 1,
+        "trainer.n_gpus_per_node": 8,
+        "trainer.total_training_steps": args.steps,
+        "trainer.total_epochs": args.steps,
+        "trainer.save_freq": min(args.steps, 25),
+        "trainer.max_actor_ckpt_to_keep": 2,
+        "trainer.val_before_train": False,
+        "trainer.test_freq": min(args.steps, 25),
+        "trainer.resume_mode": "auto",
+        "trainer.v1.trainer_mode": "sync",
+        "ray_kwargs.ray_init.runtime_env.py_executable": sys.executable,
+        "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH": str(out / "metrics.jsonl"),
+    }
+    if run.schedule:
+        params = {
+            "experiment": run.name,
+            "accuracy_path": str(export_path(args.root, RUNS[0].name, args.steps)),
+            "format_path": str(export_path(args.root, RUNS[1].name, args.steps)),
+            "seed": seed,
+            "chunk_size": args.chunk_size,
+            "coefficient": 1.0,
+        }
+        opts.update({f"+{actor}.cmopd.{k}": v for k, v in params.items()})
+    return [f"{k}={json.dumps(v)}" for k, v in opts.items()]
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--only", choices=EXPERIMENTS, action="append", help="Repeat to select runs in study order")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--batch", type=int, default=32, help="Prompts per optimizer update")
+    parser.add_argument("--chunk-size", type=int, default=256, help="Response tokens per KL chunk")
+    parser.add_argument("--data", type=Path, default=ROOT / "data/rlla_4k")
+    parser.add_argument("--output", type=Path, default=ROOT / "checkpoints/cmopd")
+    parser.add_argument("--smoke", action="store_true", help="Two updates in a separate checkpoint tree")
+    parser.add_argument("--prepare", action="store_true", help="Fetch and verify ToolRL even in plan mode")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true", help="Launch training sequentially on eight visible GPUs")
+    mode.add_argument("--upload-only", action="store_true", help="Publish completed teachers without training")
+    parser.add_argument("--wandb", action="store_true", help="Enable verl's Weights & Biases logger")
+    parser.add_argument("--upload-teachers", action="store_true", help="Upload each final teacher after training")
+    parser.add_argument("--verbose", action="store_true", help="Show every Hydra override")
+    args = parser.parse_args(argv)
+    if args.smoke and (args.upload_only or args.upload_teachers):
+        parser.error("Smoke checkpoints cannot be published")
+    if args.upload_only and args.only and any(name not in {r.name for r in RUNS[:2]} for name in args.only):
+        parser.error("--upload-only accepts specialist teacher names only")
+    if args.batch < 1 or args.chunk_size < 1 or args.seed < 0:
+        parser.error("Batch and chunk size must be positive; seed must be nonnegative")
+    args.data = args.data.resolve()
+    args.root = args.output.resolve() / ("smoke" if args.smoke else "study") / f"seed_{args.seed}"
+    args.steps = 2 if args.smoke else 150
+    return args
+
+
+def train(run, args, options, final, out):
+    marker = out / "completed"
+    if marker.exists():
+        verify_export(final)
+        return
+    if run.schedule:
+        for specialist in RUNS[:2]:
+            verify_export(export_path(args.root, specialist.name, args.steps))
+    out.mkdir(parents=True, exist_ok=True)
+    manifest = out / "overrides.json"
+    if manifest.exists() and json.loads(manifest.read_text()) != options:
+        raise RuntimeError(f"Configuration changed in {out}. Use a different --output directory.")
+    manifest.write_text(json.dumps(options, indent=2))
+    metrics = out / "metrics.jsonl"
+    if metrics.exists():
+        # The verl file logger truncates its destination on each restart.
+        metrics.rename(out / f"metrics-{metrics.stat().st_mtime_ns}.jsonl")
+    env = training_env(ROOT, out, args)
+    subprocess.run([sys.executable, "-m", "verl.trainer.main_ppo", *options], cwd=ROOT, env=env, check=True)
+    verify_export(final)
+    marker.touch()
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.execute:
+        import torch
+
+        if torch.cuda.device_count() != 8:
+            raise SystemExit("Expected exactly eight visible CUDA devices on one node")
+        if args.wandb and not os.getenv("WANDB_API_KEY"):
+            raise SystemExit("Set WANDB_API_KEY on the pod before training.")
+    if args.prepare or args.execute:
+        prepare(args.data)
+    runs = [run for run in RUNS if not args.only or run.name in args.only]
+    if args.upload_only:
+        runs = [run for run in runs if run in RUNS[:2]]
+    publish = args.upload_only or (args.execute and args.upload_teachers)
+    hub = hub_client() if publish and any(r in RUNS[:2] for r in runs) else None
+    failed = []
+    for run in runs:
+        options = overrides(run, args)
+        print(f"{run.name}   {args.steps} updates   GDPO {run.weights}", flush=True)
+        if args.verbose:
+            print("\n".join(options))
+        final = export_path(args.root, run.name, args.steps)
+        out = args.root / run.name
+        if args.execute:
+            train(run, args, options, final, out)
+        if hub and run in RUNS[:2]:
+            try:
+                upload_teacher(*hub, run, args.seed, final, out)
+            except Exception as exc:
+                # Preserve the expensive local training result and allow other jobs to proceed.
+                failed.append(run.name)
+                print(f"Upload failed for {run.name} ({type(exc).__name__}): {exc}", file=sys.stderr)
+    if failed:
+        raise SystemExit(f"Retry with --upload-only and the same seed/output: {', '.join(failed)}")
+
+
+if __name__ == "__main__":
+    main()

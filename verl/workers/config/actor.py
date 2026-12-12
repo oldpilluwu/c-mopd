@@ -186,6 +186,7 @@ class ActorConfig(BaseConfig):
     # batch_num_tokens: number of valid tokens in global batch
     # global_batch_size: global batch size
     global_batch_info: dict = field(default_factory=dict)
+    cmopd: dict = field(default_factory=dict)
 
     def __post_init__(self):
         """Validate actor configuration parameters."""

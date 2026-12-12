@@ -416,8 +416,14 @@ def compute_gdpo_outcome_advantage(
             "component keys returned by compute_score (e.g. ['format_reward', 'accuracy_reward'])."
         )
         device = token_level_rewards.device
-        prompt_length = batch["prompts"].size(1)
-        valid_response_length = batch["attention_mask"][:, prompt_length:].sum(dim=1) - 1
+        if "attention_mask" in batch and "prompts" in batch:
+            prompt_length = batch["prompts"].size(1)
+            valid_response_length = batch["attention_mask"][:, prompt_length:].sum(dim=1) - 1
+        else:
+            # The v1 queue carries only the response mask. GRPO sums over token
+            # positions, so place the outcome on the last unmasked response token.
+            positions = torch.arange(response_mask.size(1), device=device)
+            valid_response_length = (response_mask.bool() * positions).amax(dim=1)
 
         score_list = []
         for key in gdpo_reward_keys:
