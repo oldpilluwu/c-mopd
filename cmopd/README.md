@@ -31,6 +31,29 @@ After each specialist finishes, the launcher publishes its final HF weights, con
 
 The launcher checks remote file sizes and records the commit ID in `hf_upload.json`. An upload failure leaves the local checkpoint usable for the remaining jobs and causes a nonzero exit after the sequence. To retry without GPUs or retraining, use `bash cmopd/pod/train.sh upload` with the same seed and output path. To retry a single teacher, append `--only teacher_accuracy_gdpo` or `--only teacher_format_gdpo`.
 
+## Repeat student training with fixed specialists
+
+On the original pod, keep both seed-42 step-150 teacher exports in place. Use the same
+W&B project and entity as the original study. From the repository root run
+
+```bash
+source .venv/bin/activate
+python -m cmopd.run --seed 43 --teacher-seed 42
+bash cmopd/pod/train.sh students 43 44
+```
+
+The first command prints the plan. The second runs the balanced GDPO baseline and
+ten distillation variants per student seed, sequentially on all eight GPUs. It
+checks the local teacher exports before starting, skips both teacher jobs and
+never uploads checkpoints. Only the W&B credential is needed. Student outputs
+and W&B groups are separate for each seed. Rerun the same command to resume.
+Keep the original seed-42 exports unchanged throughout the study.
+
+For a subset or another teacher seed, use the Python launcher, for example
+`python -m cmopd.run --execute --wandb --teacher-seed 42 --seed 43 --only smopd_forward_kl_full_vocab`.
+The teacher and student directories share the same output root. Without
+`--teacher-seed`, the ordinary study still trains its own specialists.
+
 ## Manual launch
 
 For local-only runs, use the following commands. The Python launcher also accepts `--wandb` and `--upload-teachers` on full training runs. The pod scripts enable both automatically for the study.
@@ -59,7 +82,7 @@ Smoke mode uses eight prompts per update and limits responses to 128 tokens. It 
 python -m cmopd.run --seed 42 --execute
 ```
 
-Each subprocess must finish successfully and export a Hugging Face checkpoint before the next starts. The first two runs train specialists independently from Qwen/Qwen2.5-1.5B-Instruct. Their final local checkpoints supply every student run, which also begins from the original Qwen model. No external specialist is used. Use repeated `--only` arguments to run a subset in study order. A selected student requires both teachers in the same seed and mode directory.
+Each subprocess must finish successfully and export a Hugging Face checkpoint before the next starts. The first two runs train specialists independently from Qwen/Qwen2.5-1.5B-Instruct. Their final local checkpoints supply every student run, which also begins from the original Qwen model. No external specialist is used. Use repeated `--only` arguments to run a subset in study order. A selected distillation run requires both teachers in the same mode directory at the selected teacher seed.
 
 Outputs are in `checkpoints/cmopd/{study,smoke}/seed_<seed>/<experiment>/`. Each contains the overrides, console-equivalent JSONL metrics, and up to two recent actor checkpoints with model, optimizer, trainer state and HF exports. Allow hundreds of GB for the study. Choose `--output` for a different storage root. Repeating a command skips completed exports, preserves prior metrics and uses verl auto-resume for incomplete jobs. Use a fresh output root for changed settings.
 
@@ -98,6 +121,10 @@ After training the specialists, run the optional probe separately. Use the same 
 ```bash
 torchrun --standalone --nproc-per-node=8 -m cmopd.diagnose --seed 42 --prompt-index 0
 ```
+
+To vary the probe seed while holding the specialists fixed, use `--seed 43 --teacher-seed 42`.
+This changes both generation and assignment randomness. The probe writes
+`norm_gradient_prompt_0_teachers_42.json` under `seed_43` for prompt 0.
 
 Each rank generates one response to the same training prompt. The probe freezes the trajectories, measures the gradient of OPD alone with respect to the student's final RMSNorm scale, and never applies an optimizer update. It uses an FP32 student for numerical comparisons and BF16 teachers. It saves `norm_gradient_prompt_<index>.json` alongside the run directories. Repeat with other indices for a broader sample.
 

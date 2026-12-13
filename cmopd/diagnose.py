@@ -10,8 +10,8 @@ import torch.distributed as dist
 from torch.nn import functional as F
 
 from .distill import LocalTeachers
-from .experiments import BOTH, EXPERIMENTS, RUNS, assignment
-from .run import ROOT, export_path, prepare
+from .experiments import BOTH, EXPERIMENTS, assignment
+from .run import ROOT, prepare, teacher_paths
 
 
 def compare(gradients, seed, draws=(1, 2, 8, 32, 128, 512)):
@@ -65,6 +65,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--teacher-seed", type=int, help="Load specialists from this seed instead of the probe seed")
     parser.add_argument("--prompt-index", type=int, default=0)
     parser.add_argument("--output", type=Path, default=ROOT / "checkpoints/cmopd")
     parser.add_argument("--data", type=Path, default=ROOT / "data/rlla_4k")
@@ -81,7 +82,7 @@ def main():
             prepare(args.data)
         dist.barrier()
         root = args.output / ("smoke" if args.smoke else "study") / f"seed_{args.seed}"
-        paths = [export_path(root, r.name, 2 if args.smoke else 150) for r in RUNS[:2]]
+        paths = teacher_paths(root, args.teacher_seed, 2 if args.smoke else 150)
         base = "Qwen/Qwen2.5-1.5B-Instruct"
         tokenizer = AutoTokenizer.from_pretrained(base)
         student = AutoModelForCausalLM.from_pretrained(base, dtype=torch.float32, attn_implementation="sdpa")
@@ -113,7 +114,9 @@ def main():
                 for row in compare(torch.stack(gathered).cpu(), args.seed):
                     report.append({"objective": name, **row})
         if rank == 0:
-            file = root / f"norm_gradient_prompt_{args.prompt_index}.json"
+            root.mkdir(parents=True, exist_ok=True)
+            suffix = "" if args.teacher_seed in (None, args.seed) else f"_teachers_{args.teacher_seed}"
+            file = root / f"norm_gradient_prompt_{args.prompt_index}{suffix}.json"
             file.write_text(json.dumps(report, indent=2))
             print(file)
     finally:

@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 mode="${1:-help}"
 case "$mode" in
-    smoke|teachers|study|upload) shift ;;
-    *) echo 'Usage: bash cmopd/pod/train.sh {smoke|teachers|study|upload} [--seed 42] [--output PATH]' >&2; exit 2 ;;
+    smoke|teachers|study|upload|students) shift ;;
+    *) echo 'Usage: bash cmopd/pod/train.sh {smoke|teachers|study|upload} [options] or students 43 44' >&2; exit 2 ;;
 esac
 if [[ ! -x .venv/bin/python ]]; then
     echo "Run bash cmopd/pod/setup.sh first." >&2
@@ -39,6 +39,22 @@ export WANDB_PROJECT="${WANDB_PROJECT:-cmopd}"
 export RAY_ADDRESS=local
 args=(--execute --wandb)
 case "$mode" in
+    students)
+        if [[ $# -eq 0 ]]; then
+            echo 'Specify student seeds, e.g. bash cmopd/pod/train.sh students 43 44' >&2
+            exit 2
+        fi
+        for seed in "$@"; do
+            if [[ ! "$seed" =~ ^(0|[1-9][0-9]*)$ || "$seed" == 42 ]]; then
+                echo 'Expected nonnegative student seeds different from the original seed 42.' >&2
+                exit 2
+            fi
+        done
+        for seed in "$@"; do
+            python -m cmopd.run "${args[@]}" --teacher-seed 42 --seed "$seed"
+        done
+        exit 0
+        ;;
     smoke)
         args+=(--smoke --only teacher_accuracy_gdpo --only teacher_format_gdpo
                --only smopd_forward_kl_top16 --only rollout_balanced_forward_kl_full_vocab

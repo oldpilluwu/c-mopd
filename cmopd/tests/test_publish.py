@@ -126,3 +126,45 @@ def test_missing_remote_files_fail_verification(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="verify"):
         upload_teacher(hub, "test", run.RUNS[1], 42, export, tmp_path)
     assert not (tmp_path / "hf_upload.json").exists()
+
+
+def test_fixed_teacher_repeats(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setattr(run, "prepare", lambda _: None)
+    monkeypatch.setattr(run, "hub_client", lambda: pytest.fail("Teacher reuse must not publish"))
+    monkeypatch.setenv("WANDB_API_KEY", "mock")
+    teachers = run.parse_args(["--output", str(tmp_path)]).root
+    common = ["--output", str(tmp_path), "--teacher-seed", "42", "--execute", "--wandb"]
+    launched = []
+
+    def simulate(command, **kwargs):
+        opts = {k: json.loads(v) for k, v in (a.split("=", 1) for a in command[3:])}
+        name = opts["trainer.experiment_name"]
+        seed = opts["data.seed"]
+        assert opts["actor_rollout_ref.rollout.seed"] == seed
+        assert opts["actor_rollout_ref.actor.data_loader_seed"] == seed
+        assert kwargs["env"]["WANDB_RUN_GROUP"] == f"study-seed-{seed}"
+        assert name not in {r.name for r in run.RUNS[:2]}
+        if run.EXPERIMENTS[name].schedule:
+            prefix = "+actor_rollout_ref.actor.cmopd."
+            assert opts[prefix + "seed"] == seed
+            for key, teacher in zip(["accuracy_path", "format_path"], run.RUNS[:2], strict=True):
+                assert opts[prefix + key] == str(run.export_path(teachers, teacher.name, 150))
+        out = teachers.parent / f"seed_{seed}" / name
+        assert opts["trainer.default_local_dir"] == str(out)
+        make_export(out)
+        launched.append((seed, name))
+
+    monkeypatch.setattr(run.subprocess, "run", simulate)
+    make_export(teachers / run.RUNS[0].name)
+    with pytest.raises(FileNotFoundError):
+        run.main([*common, "--seed", "43"])
+    assert not launched
+    make_export(teachers / run.RUNS[1].name)
+    for seed in (43, 44, 43):
+        run.main([*common, "--seed", str(seed)])
+    assert launched == [(seed, r.name) for seed in (43, 44) for r in run.RUNS[2:]]
+    assert not list(teachers.glob("*/completed"))
+    for flags in (["--upload-only"], ["--upload-teachers"], ["--only", run.RUNS[0].name]):
+        with pytest.raises(SystemExit):
+            run.parse_args(["--teacher-seed", "42", *flags])

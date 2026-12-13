@@ -39,6 +39,11 @@ def export_path(root, name, steps):
     return root / name / f"global_step_{steps}" / "actor" / "huggingface"
 
 
+def teacher_paths(root, teacher_seed, steps):
+    source = root if teacher_seed is None else root.with_name(f"seed_{teacher_seed}")
+    return [export_path(source, teacher.name, steps) for teacher in RUNS[:2]]
+
+
 def verify_export(path):
     index = json.loads((path / "model.safetensors.index.json").read_text())
     shards = set(index["weight_map"].values())
@@ -118,8 +123,8 @@ def overrides(run, args):
     if run.schedule:
         params = {
             "experiment": run.name,
-            "accuracy_path": str(export_path(args.root, RUNS[0].name, args.steps)),
-            "format_path": str(export_path(args.root, RUNS[1].name, args.steps)),
+            "accuracy_path": str(args.teachers[0]),
+            "format_path": str(args.teachers[1]),
             "seed": seed,
             "chunk_size": args.chunk_size,
             "coefficient": 1.0,
@@ -132,6 +137,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--only", choices=EXPERIMENTS, action="append", help="Repeat to select runs in study order")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--teacher-seed", type=int, help="Reuse this seed's specialists and skip teacher training and publication"
+    )
     parser.add_argument("--batch", type=int, default=32, help="Prompts per optimizer update")
     parser.add_argument("--chunk-size", type=int, default=256, help="Response tokens per KL chunk")
     parser.add_argument("--data", type=Path, default=ROOT / "data/rlla_4k")
@@ -145,6 +153,11 @@ def parse_args(argv=None):
     parser.add_argument("--upload-teachers", action="store_true", help="Upload each final teacher after training")
     parser.add_argument("--verbose", action="store_true", help="Show every Hydra override")
     args = parser.parse_args(argv)
+    if args.teacher_seed is not None:
+        if args.teacher_seed < 0 or args.upload_only or args.upload_teachers:
+            parser.error("--teacher-seed requires a nonnegative seed and cannot be combined with uploads")
+        if args.only and any(r.name in args.only for r in RUNS[:2]):
+            parser.error("--teacher-seed cannot select teacher training runs")
     if args.smoke and (args.upload_only or args.upload_teachers):
         parser.error("Smoke checkpoints cannot be published")
     if args.upload_only and args.only and any(name not in {r.name for r in RUNS[:2]} for name in args.only):
@@ -154,21 +167,22 @@ def parse_args(argv=None):
     args.data = args.data.resolve()
     args.root = args.output.resolve() / ("smoke" if args.smoke else "study") / f"seed_{args.seed}"
     args.steps = 2 if args.smoke else 150
+    args.teachers = teacher_paths(args.root, args.teacher_seed, args.steps)
     return args
 
 
 def train(run, args, options, final, out):
     marker = out / "completed"
+    manifest = out / "overrides.json"
+    if manifest.exists() and json.loads(manifest.read_text()) != options:
+        raise RuntimeError(f"Configuration changed in {out}. Use a different --output directory.")
     if marker.exists():
         verify_export(final)
         return
     if run.schedule:
-        for specialist in RUNS[:2]:
-            verify_export(export_path(args.root, specialist.name, args.steps))
+        for path in args.teachers:
+            verify_export(path)
     out.mkdir(parents=True, exist_ok=True)
-    manifest = out / "overrides.json"
-    if manifest.exists() and json.loads(manifest.read_text()) != options:
-        raise RuntimeError(f"Configuration changed in {out}. Use a different --output directory.")
     manifest.write_text(json.dumps(options, indent=2))
     metrics = out / "metrics.jsonl"
     if metrics.exists():
@@ -191,7 +205,14 @@ def main(argv=None):
             raise SystemExit("Set WANDB_API_KEY on the pod before training.")
     if args.prepare or args.execute:
         prepare(args.data)
-    runs = [run for run in RUNS if not args.only or run.name in args.only]
+    candidates = RUNS if args.teacher_seed is None else RUNS[2:]
+    runs = [run for run in candidates if not args.only or run.name in args.only]
+    if args.teacher_seed is not None and any(run.schedule for run in runs):
+        print(f"Student seed {args.seed}, fixed teacher seed {args.teacher_seed}", flush=True)
+        if args.execute:
+            # Fail before spending a baseline run on a pod missing the specialists.
+            for path in args.teachers:
+                verify_export(path)
     if args.upload_only:
         runs = [run for run in runs if run in RUNS[:2]]
     publish = args.upload_only or (args.execute and args.upload_teachers)
