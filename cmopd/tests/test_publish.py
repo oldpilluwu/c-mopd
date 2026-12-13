@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -168,3 +169,30 @@ def test_fixed_teacher_repeats(tmp_path, monkeypatch):
     for flags in (["--upload-only"], ["--upload-teachers"], ["--only", run.RUNS[0].name]):
         with pytest.raises(SystemExit):
             run.parse_args(["--teacher-seed", "42", *flags])
+
+
+def test_fusion_launch_reuses_original_teachers(tmp_path, monkeypatch):
+    base = ["--output", str(tmp_path), "--teacher-seed", "42", "--execute"]
+    teachers = run.parse_args(base).root
+    for teacher in run.RUNS[:2]:
+        make_export(teachers / teacher.name)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setattr(run, "prepare", lambda _: None)
+    launched = []
+
+    def simulate(command, **kwargs):
+        opts = {k: json.loads(v) for k, v in (a.split("=", 1) for a in command[3:])}
+        prefix = "+actor_rollout_ref.actor.cmopd."
+        name = opts[prefix + "experiment"]
+        assert opts[prefix + "accuracy_path"] == str(run.export_path(teachers, run.RUNS[0].name, 150))
+        assert opts[prefix + "format_path"] == str(run.export_path(teachers, run.RUNS[1].name, 150))
+        assert run.EXPERIMENTS[name].schedule == "smopd"
+        launched.append((opts["data.seed"], name))
+        make_export(Path(opts["trainer.default_local_dir"]))
+
+    monkeypatch.setattr(run.subprocess, "run", simulate)
+    for seed in (42, 43, 42):
+        run.main([*base, "--fusion", "--seed", str(seed)])
+    assert launched == [(seed, r.name) for seed in (42, 43) for r in run.FUSION_RUNS]
+    run.main([*base, "--only", run.FUSION_RUNS[-1].name, "--seed", "44"])
+    assert launched[-1] == (44, run.FUSION_RUNS[-1].name)

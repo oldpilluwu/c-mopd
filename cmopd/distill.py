@@ -9,6 +9,22 @@ from torch.utils.checkpoint import checkpoint
 from .experiments import ACCURACY, BOTH, FORMAT, Experiment
 
 
+def _mean_logits(teachers, ids=None):
+    # Gather before converting to FP32 when the support is already known.
+    values = [(t if ids is None else t.gather(-1, ids)).float() for t in teachers]
+    return values[0] if len(values) == 1 else (values[0] + values[1]) * 0.5
+
+
+def _pooled_logits(teachers, k):
+    # Rank each distinct candidate once, using both teachers' scores even if
+    # only one of them proposed the token. There are at least k unique IDs.
+    candidates = torch.cat([t.topk(k).indices for t in teachers], dim=-1).sort(-1).values
+    scores = _mean_logits(teachers, candidates)
+    scores[:, 1:].masked_fill_(candidates[:, 1:] == candidates[:, :-1], -torch.inf)
+    scores, keep = scores.topk(k)
+    return scores, candidates.gather(-1, keep)
+
+
 def divergence(student: torch.Tensor, teachers: list[torch.Tensor], experiment: Experiment) -> torch.Tensor:
     """Per-position KL. Inputs are raw [tokens, vocab] logits, evaluated at temperature one."""
     if len(teachers) not in (1, 2) or any(t.shape != student.shape for t in teachers):
@@ -16,11 +32,22 @@ def divergence(student: torch.Tensor, teachers: list[torch.Tensor], experiment: 
     k = experiment.k
     student = student.float()
     with torch.no_grad():
-        logs = [t.float().log_softmax(-1) for t in teachers]
-        if k is not None and not experiment.reverse:
+        if experiment.logit_fusion:
+            if k is None:
+                raise ValueError("Logit fusion requires top-k support")
+            if experiment.reverse:
+                ids = student.topk(k).indices
+                scores = _mean_logits(teachers, ids)
+            elif experiment.combined_topk or len(teachers) == 1:
+                scores, ids = _mean_logits(teachers).topk(k)
+            else:
+                scores, ids = _pooled_logits(teachers, k)
+            log_q = scores.log_softmax(-1)
+            prob = log_q.exp()
+        elif k is not None and not experiment.reverse and not experiment.combined_topk:
             # SMOPD Eq. 6: pool equally weighted candidates, prune to k BEFORE coalescing
             # repeated IDs. The common log(1/M) cancels under support normalization.
-            entries = [q.topk(k) for q in logs]
+            entries = [t.float().log_softmax(-1).topk(k) for t in teachers]
             ids = torch.cat([e.indices for e in entries], -1)
             scores = torch.cat([e.values for e in entries], -1)
             if len(entries) > 1:
@@ -32,12 +59,17 @@ def divergence(student: torch.Tensor, teachers: list[torch.Tensor], experiment: 
             mass = torch.zeros_like(prob).scatter_add_(-1, groups, prob).gather(-1, groups)
             log_q = mass.clamp_min(torch.finfo(mass.dtype).tiny).log()
         else:
+            logs = [t.float().log_softmax(-1) for t in teachers]
             log_q = logs[0] if len(logs) == 1 else torch.logaddexp(*logs) - math.log(2)
             if experiment.reverse:
                 if k is None:
                     raise ValueError("Reverse KL requires a student top-k support")
                 ids = student.topk(k).indices
                 log_q = log_q.gather(-1, ids).log_softmax(-1)
+            elif k is not None:
+                scores, ids = log_q.topk(k)
+                log_q = scores.log_softmax(-1)
+                prob = log_q.exp()
 
     if experiment.reverse:
         log_p = student.gather(-1, ids).log_softmax(-1)

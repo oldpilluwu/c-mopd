@@ -7,7 +7,7 @@ import torch
 
 from cmopd.diagnose import compare, probe
 from cmopd.distill import LocalTeachers, divergence
-from cmopd.experiments import EXPERIMENTS, RUNS, assignment
+from cmopd.experiments import EXPERIMENTS, FUSION_RUNS, RUNS, assignment
 from cmopd.rlla import compute_score
 from cmopd.run import ROOT, overrides, parse_args
 from cmopd.worker import ColocatedLoss
@@ -52,13 +52,13 @@ def test_hydra_study():
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
 
-    assert len(EXPERIMENTS) == 13
+    assert len(RUNS) == 13 and len(FUSION_RUNS) == 4 and len(EXPERIMENTS) == 17
     assert [r.name for r in RUNS if r.k is None] == [
         "smopd_forward_kl_full_vocab",
         "rollout_balanced_forward_kl_full_vocab",
     ]
     with initialize_config_dir(config_dir=str(ROOT / "verl/trainer/config"), version_base=None):
-        for run in RUNS:
+        for run in EXPERIMENTS.values():
             cfg = compose(config_name="ppo_trainer", overrides=overrides(run, parse_args([])))
             OmegaConf.resolve(cfg)
             assert cfg.trainer.n_gpus_per_node == 8 and not cfg.distillation.enabled
@@ -144,6 +144,76 @@ def test_pooled_topk_duplicate_ids():
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("run", FUSION_RUNS, ids=lambda r: r.name)
+def test_fusion_forward_and_backward(run):
+    torch.manual_seed(31)
+    student = torch.randn(3, 50, requires_grad=True)
+    # Disjoint peaks, overlapping supports, and a consensus token (32) outside
+    # both teachers' top 16 on row zero. It wins after full-vocabulary fusion.
+    a, b = torch.randn(2, 3, 50).unbind()
+    a[0, :16] += 10
+    b[0, 16:32] += 10
+    a[0, 32] = b[0, 32] = 7
+    b[2] = a[2]
+    a, b = a.detach().requires_grad_(), b.detach().requires_grad_()
+    loss = divergence(student, [a, b], run)
+    with torch.no_grad():
+        q = ((a + b) / 2).softmax(-1) if run.logit_fusion else (a.softmax(-1) + b.softmax(-1)) / 2
+        if run.reverse:
+            ids = student.topk(16).indices
+        elif run.combined_topk:
+            ids = q.topk(16).indices
+        else:
+            supports = []
+            for x, y, mass in zip(a, b, q, strict=True):
+                union = set(x.topk(16).indices.tolist()) | set(y.topk(16).indices.tolist())
+                supports.append(sorted(union, key=lambda i: mass[i], reverse=True)[:16])
+            ids = torch.tensor(supports)
+        if run.logit_fusion and not run.reverse:
+            assert (32 in ids[0]) == run.combined_topk
+        q = q.gather(-1, ids)
+        q = q / q.sum(-1, keepdim=True)
+    if run.reverse:
+        p = student.gather(-1, ids).softmax(-1)
+        expected = (p * (p.log() - q.log())).sum(-1)
+    else:
+        expected = (q * (q.log() - student.log_softmax(-1).gather(-1, ids))).sum(-1)
+    torch.testing.assert_close(loss, expected)
+    loss.sum().backward()
+    torch.testing.assert_close(student.grad, torch.autograd.grad(expected.sum(), student)[0])
+    assert a.grad is None and b.grad is None
+    # A constant shift per teacher must not affect a fused distribution.
+    torch.testing.assert_close(loss, divergence(student, [b + 20, a - 12], run), atol=2e-6, rtol=1e-5)
+
+
+def test_combined_probability_can_select_token_outside_both_topk():
+    a = torch.full((1, 33), -20.0)
+    b = a.clone()
+    a[0, :16] = b[0, 16:32] = 0
+    a[0, 32] = b[0, 32] = -0.1
+    student = torch.zeros_like(a, requires_grad=True)
+    loss = divergence(student, [a, b], EXPERIMENTS["smopd_forward_kl_top16_combined"])
+    # Forward KL gradient equals p - q. Token 32 has the highest mixture mass.
+    target = student.softmax(-1) - torch.autograd.grad(loss.sum(), student)[0]
+    assert target.argmax().item() == 32
+    assert (target > 1e-6).sum().item() == 16
+
+
+def test_reverse_logit_fusion_gradient_equals_mean_of_single_teachers():
+    torch.manual_seed(11)
+    student = torch.randn(5, 47, requires_grad=True)
+    teachers = list(torch.randn(2, 5, 47).unbind())
+
+    def gradient(targets, name):
+        loss = divergence(student, targets, EXPERIMENTS[name]).sum()
+        return torch.autograd.grad(loss, student)[0]
+
+    fused = gradient(teachers, "smopd_logit_fusion_reverse_kl_top16")
+    individual = [gradient([t], "smopd_reverse_kl_top16") for t in teachers]
+    torch.testing.assert_close(fused, torch.stack(individual).mean(0), atol=1e-6, rtol=1e-5)
+    assert fused.scatter(-1, student.topk(16).indices, 0).count_nonzero() == 0
+
+
 def test_fixed_student_diagnostic():
     from transformers import Qwen2Config, Qwen2ForCausalLM
 
@@ -170,7 +240,7 @@ def test_fixed_student_diagnostic():
     torch.testing.assert_close(before, weight)
 
 
-@pytest.mark.parametrize("run", RUNS[3:], ids=lambda r: r.name)
+@pytest.mark.parametrize("run", [*RUNS[3:], *FUSION_RUNS], ids=lambda r: r.name)
 def test_qwen_packed_loss_and_gradient(run):
     from transformers import Qwen2Config, Qwen2ForCausalLM
 

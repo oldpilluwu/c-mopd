@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from urllib.request import urlopen
 
-from .experiments import EXPERIMENTS, RUNS
+from .experiments import EXPERIMENTS, FUSION_RUNS, RUNS
 from .publish import hub_client, training_env, upload_teacher
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -135,7 +135,9 @@ def overrides(run, args):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--only", choices=EXPERIMENTS, action="append", help="Repeat to select runs in study order")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--only", choices=EXPERIMENTS, action="append", help="Repeat to select runs in study order")
+    selection.add_argument("--fusion", action="store_true", help="Run just the four additional SMOPD fusion variants")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--teacher-seed", type=int, help="Reuse this seed's specialists and skip teacher training and publication"
@@ -153,6 +155,8 @@ def parse_args(argv=None):
     parser.add_argument("--upload-teachers", action="store_true", help="Upload each final teacher after training")
     parser.add_argument("--verbose", action="store_true", help="Show every Hydra override")
     args = parser.parse_args(argv)
+    if args.fusion and (args.upload_only or args.upload_teachers):
+        parser.error("--fusion uses existing specialists and cannot publish teachers")
     if args.teacher_seed is not None:
         if args.teacher_seed < 0 or args.upload_only or args.upload_teachers:
             parser.error("--teacher-seed requires a nonnegative seed and cannot be combined with uploads")
@@ -205,10 +209,15 @@ def main(argv=None):
             raise SystemExit("Set WANDB_API_KEY on the pod before training.")
     if args.prepare or args.execute:
         prepare(args.data)
-    candidates = RUNS if args.teacher_seed is None else RUNS[2:]
-    runs = [run for run in candidates if not args.only or run.name in args.only]
-    if args.teacher_seed is not None and any(run.schedule for run in runs):
-        print(f"Student seed {args.seed}, fixed teacher seed {args.teacher_seed}", flush=True)
+    if args.fusion:
+        runs = FUSION_RUNS
+    elif args.only:
+        runs = [run for run in EXPERIMENTS.values() if run.name in args.only]
+    else:
+        runs = RUNS if args.teacher_seed is None else RUNS[2:]
+    if not any(run in RUNS[:2] for run in runs) and any(run.schedule for run in runs):
+        teacher_seed = args.seed if args.teacher_seed is None else args.teacher_seed
+        print(f"Student seed {args.seed}, fixed teacher seed {teacher_seed}", flush=True)
         if args.execute:
             # Fail before spending a baseline run on a pod missing the specialists.
             for path in args.teachers:

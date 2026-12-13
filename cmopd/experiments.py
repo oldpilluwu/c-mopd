@@ -11,6 +11,8 @@ class Experiment:
     schedule: str | None = None
     reverse: bool = False
     k: int | None = 16
+    logit_fusion: bool = False
+    combined_topk: bool = False  # Forward KL only, select after combining the full vocabulary.
 
 
 RUNS = [
@@ -25,7 +27,14 @@ for reverse in (False, True):
         if not reverse and schedule in ("smopd", "rollout_balanced"):
             RUNS.append(Experiment(prefix + "_full_vocab", schedule=schedule, k=None))
 
-EXPERIMENTS = {run.name: run for run in RUNS}
+# Keep the original study and seed repeats unchanged. Fusion runs are opt-in.
+FUSION_RUNS = (
+    Experiment("smopd_forward_kl_top16_combined", schedule="smopd", combined_topk=True),
+    Experiment("smopd_logit_fusion_forward_kl_top16_combined", schedule="smopd", logit_fusion=True, combined_topk=True),
+    Experiment("smopd_logit_fusion_forward_kl_top16_pooled", schedule="smopd", logit_fusion=True),
+    Experiment("smopd_logit_fusion_reverse_kl_top16", schedule="smopd", reverse=True, logit_fusion=True),
+)
+EXPERIMENTS = {run.name: run for run in (*RUNS, *FUSION_RUNS)}
 ACCURACY, FORMAT, BOTH = 0, 1, 2
 
 

@@ -93,7 +93,7 @@ Outputs are in `checkpoints/cmopd/{study,smoke}/seed_<seed>/<experiment>/`. Each
 | `teacher_accuracy_gdpo` | 0.9 | 0.1 | None |
 | `teacher_format_gdpo` | 0.1 | 0.9 | None |
 | `baseline_balanced_gdpo` | 0.5 | 0.5 | None |
-| All ten student runs | 0.5 | 0.5 | GDPO plus token-mean KL with coefficient 1 |
+| All distillation runs, including optional fusion variants | 0.5 | 0.5 | GDPO plus token-mean KL with coefficient 1 |
 
 | Prefix | Teacher assignment | Forward top-16 | Full forward | Student top-16 reverse |
 |---|---|---|---|---|
@@ -112,7 +112,53 @@ The study uses 150 optimizer updates, eight student responses per prompt, learni
 
 - Full forward KL uses an equal arithmetic mixture of full teacher probabilities for SMOPD.
 - Forward top-16 follows [Eq. 6](https://arxiv.org/html/2608.03092v2#S3.SS2). Keep the largest 16 pooled candidates, normalize their masses and combine duplicate IDs after selection. Student probabilities use the full vocabulary denominator. These normalization and duplicate conventions are explicit reproduction choices.
-- Reverse KL takes the student's top 16 IDs, restricts the student and the arithmetic teacher target to those IDs, then renormalizes each. This extends the paper's sampled-token reverse objective. No geometric mixture runs are included.
+- The original reverse KL takes the student's top 16 IDs, restricts the student and the arithmetic teacher target to those IDs, then renormalizes each. This extends the paper's sampled-token reverse objective.
+
+## Optional SMOPD fusion experiments
+
+The four additional runs keep both teachers on every rollout. They reuse the
+seed-42 specialists, preserve the original run names and leave the default
+`study` and `students` schedules unchanged.
+
+| Experiment | Teacher scores and support |
+|---|---|
+| `smopd_forward_kl_top16_combined` | Average full teacher probabilities, take the mixture's top 16, then renormalize. |
+| `smopd_logit_fusion_forward_kl_top16_combined` | Average raw logits across the full vocabulary, take the top 16 and apply softmax. |
+| `smopd_logit_fusion_forward_kl_top16_pooled` | Take the union of the two top-16 ID lists. Rank each distinct ID by the mean of both logits, keep 16 and apply softmax. |
+| `smopd_logit_fusion_reverse_kl_top16` | Use the student's top 16. Average teacher logits on those IDs, then normalize student and teacher separately on that support. |
+
+In the pooled logit variant, both teachers score each candidate even when only
+one proposed it. The original `smopd_forward_kl_top16` retains its duplicate
+handling and probability pooling. All forward variants use the student's full
+softmax denominator. Logit fusion uses the arithmetic mean of raw logits at
+temperature one, equivalent to a normalized geometric mean of probabilities.
+
+From the repository root on the original pod, preview the plan and launch
+only these four experiments per seed. The pod command uses W&B and runs one
+experiment at a time. Pass just `42` to run a single seed.
+
+```bash
+source .venv/bin/activate
+python -m cmopd.run --fusion --seed 42 --teacher-seed 42
+bash cmopd/pod/train.sh fusion 42 43 44
+```
+
+Use `python -m cmopd.run --execute --smoke --fusion --teacher-seed 42`
+for two updates per variant using existing seed-42 smoke teachers.
+To select one variant, replace `--fusion` with `--only EXPERIMENT_NAME`.
+
+The following optional probe compares all seven objectives on the same eight
+fixed responses and writes `fusion_gradient_prompt_0.json` separately.
+
+```bash
+torchrun --standalone --nproc-per-node=8 -m cmopd.diagnose --fusion --seed 42 --teacher-seed 42 --prompt-index 0
+```
+
+On fixed student support, the log of the fused teacher distribution differs
+from the mean of the two normalized log distributions by a constant across
+tokens. This constant drops out of the reverse KL student gradient. The
+equal-weight gradient gap for reverse logit fusion should therefore be near
+rounding error. The KL values themselves can differ.
 
 ## Fixed-student diagnostic
 

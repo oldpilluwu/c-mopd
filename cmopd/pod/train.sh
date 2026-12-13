@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 mode="${1:-help}"
 case "$mode" in
-    smoke|teachers|study|upload|students) shift ;;
-    *) echo 'Usage: bash cmopd/pod/train.sh {smoke|teachers|study|upload} [options] or students 43 44' >&2; exit 2 ;;
+    smoke|teachers|study|upload|students|fusion) shift ;;
+    *) echo 'Usage: bash cmopd/pod/train.sh {smoke|teachers|study|upload} [options] or {students|fusion} SEED ...' >&2; exit 2 ;;
 esac
 if [[ ! -x .venv/bin/python ]]; then
     echo "Run bash cmopd/pod/setup.sh first." >&2
@@ -39,14 +39,17 @@ export WANDB_PROJECT="${WANDB_PROJECT:-cmopd}"
 export RAY_ADDRESS=local
 args=(--execute --wandb)
 case "$mode" in
-    students)
+    students|fusion)
         if [[ $# -eq 0 ]]; then
-            echo 'Specify student seeds, e.g. bash cmopd/pod/train.sh students 43 44' >&2
+            echo "Specify student seeds, e.g. bash cmopd/pod/train.sh $mode 43 44" >&2
             exit 2
         fi
+        if [[ "$mode" == fusion ]]; then
+            args+=(--fusion)
+        fi
         for seed in "$@"; do
-            if [[ ! "$seed" =~ ^(0|[1-9][0-9]*)$ || "$seed" == 42 ]]; then
-                echo 'Expected nonnegative student seeds different from the original seed 42.' >&2
+            if [[ ! "$seed" =~ ^(0|[1-9][0-9]*)$ || ( "$mode" == students && "$seed" == 42 ) ]]; then
+                echo 'Use nonnegative seeds. Seed 42 is allowed for fusion only here.' >&2
                 exit 2
             fi
         done

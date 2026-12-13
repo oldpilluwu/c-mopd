@@ -10,7 +10,7 @@ import torch.distributed as dist
 from torch.nn import functional as F
 
 from .distill import LocalTeachers
-from .experiments import BOTH, EXPERIMENTS, assignment
+from .experiments import BOTH, EXPERIMENTS, FUSION_RUNS, assignment
 from .run import ROOT, prepare, teacher_paths
 
 
@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "checkpoints/cmopd")
     parser.add_argument("--data", type=Path, default=ROOT / "data/rlla_4k")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--fusion", action="store_true", help="Include all four fusion variants in a separate report")
     args = parser.parse_args()
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
@@ -105,7 +106,10 @@ def main():
         length = len(ids) - prompt.input_ids.size(1)
         teachers = LocalTeachers.load(paths, EXPERIMENTS["smopd_forward_kl_full_vocab"], 256, device)
         report = []
-        for name in ("smopd_forward_kl_full_vocab", "smopd_forward_kl_top16", "smopd_reverse_kl_top16"):
+        objectives = ["smopd_forward_kl_full_vocab", "smopd_forward_kl_top16", "smopd_reverse_kl_top16"]
+        if args.fusion:
+            objectives.extend(run.name for run in FUSION_RUNS)
+        for name in objectives:
             teachers.experiment = EXPERIMENTS[name]
             local = probe(student, teachers, ids, length, parameter)
             gathered = [torch.empty_like(local) for _ in range(8)]
@@ -116,7 +120,8 @@ def main():
         if rank == 0:
             root.mkdir(parents=True, exist_ok=True)
             suffix = "" if args.teacher_seed in (None, args.seed) else f"_teachers_{args.teacher_seed}"
-            file = root / f"norm_gradient_prompt_{args.prompt_index}{suffix}.json"
+            prefix = "fusion" if args.fusion else "norm"
+            file = root / f"{prefix}_gradient_prompt_{args.prompt_index}{suffix}.json"
             file.write_text(json.dumps(report, indent=2))
             print(file)
     finally:
