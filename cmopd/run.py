@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from urllib.request import urlopen
 
-from .experiments import EXPERIMENTS, FUSION_RUNS, RUNS
+from .experiments import EXPERIMENTS, FULL_STEP_RUNS, FUSION_RUNS, RUNS
 from .publish import hub_client, training_env, upload_teacher
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,6 +138,7 @@ def parse_args(argv=None):
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--only", choices=EXPERIMENTS, action="append", help="Repeat to select runs in study order")
     selection.add_argument("--fusion", action="store_true", help="Run just the four additional SMOPD fusion variants")
+    selection.add_argument("--full-step", action="store_true", help="Run both step schedules with full forward KL")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--teacher-seed", type=int, help="Reuse this seed's specialists and skip teacher training and publication"
@@ -155,8 +156,8 @@ def parse_args(argv=None):
     parser.add_argument("--upload-teachers", action="store_true", help="Upload each final teacher after training")
     parser.add_argument("--verbose", action="store_true", help="Show every Hydra override")
     args = parser.parse_args(argv)
-    if args.fusion and (args.upload_only or args.upload_teachers):
-        parser.error("--fusion uses existing specialists and cannot publish teachers")
+    if (args.fusion or args.full_step) and (args.upload_only or args.upload_teachers):
+        parser.error("These comparisons use existing specialists and cannot publish teachers")
     if args.teacher_seed is not None:
         if args.teacher_seed < 0 or args.upload_only or args.upload_teachers:
             parser.error("--teacher-seed requires a nonnegative seed and cannot be combined with uploads")
@@ -211,6 +212,8 @@ def main(argv=None):
         prepare(args.data)
     if args.fusion:
         runs = FUSION_RUNS
+    elif args.full_step:
+        runs = FULL_STEP_RUNS
     elif args.only:
         runs = [run for run in EXPERIMENTS.values() if run.name in args.only]
     else:

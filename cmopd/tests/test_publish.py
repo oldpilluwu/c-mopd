@@ -171,7 +171,8 @@ def test_fixed_teacher_repeats(tmp_path, monkeypatch):
             run.parse_args(["--teacher-seed", "42", *flags])
 
 
-def test_fusion_launch_reuses_original_teachers(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("flag", "variants"), [("--fusion", run.FUSION_RUNS), ("--full-step", run.FULL_STEP_RUNS)])
+def test_extension_reuses_original_teachers(tmp_path, monkeypatch, flag, variants):
     base = ["--output", str(tmp_path), "--teacher-seed", "42", "--execute"]
     teachers = run.parse_args(base).root
     for teacher in run.RUNS[:2]:
@@ -186,13 +187,17 @@ def test_fusion_launch_reuses_original_teachers(tmp_path, monkeypatch):
         name = opts[prefix + "experiment"]
         assert opts[prefix + "accuracy_path"] == str(run.export_path(teachers, run.RUNS[0].name, 150))
         assert opts[prefix + "format_path"] == str(run.export_path(teachers, run.RUNS[1].name, 150))
-        assert run.EXPERIMENTS[name].schedule == "smopd"
+        if flag == "--full-step":
+            assert run.EXPERIMENTS[name].k is None and not run.EXPERIMENTS[name].reverse
+            assert run.EXPERIMENTS[name].schedule in ("random_step", "alternating_step")
+        else:
+            assert run.EXPERIMENTS[name].schedule == "smopd"
         launched.append((opts["data.seed"], name))
         make_export(Path(opts["trainer.default_local_dir"]))
 
     monkeypatch.setattr(run.subprocess, "run", simulate)
     for seed in (42, 43, 42):
-        run.main([*base, "--fusion", "--seed", str(seed)])
-    assert launched == [(seed, r.name) for seed in (42, 43) for r in run.FUSION_RUNS]
-    run.main([*base, "--only", run.FUSION_RUNS[-1].name, "--seed", "44"])
-    assert launched[-1] == (44, run.FUSION_RUNS[-1].name)
+        run.main([*base, flag, "--seed", str(seed)])
+    assert launched == [(seed, r.name) for seed in (42, 43) for r in variants]
+    run.main([*base, "--only", variants[-1].name, "--seed", "44"])
+    assert launched[-1] == (44, variants[-1].name)

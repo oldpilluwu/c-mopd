@@ -34,7 +34,11 @@ FUSION_RUNS = (
     Experiment("smopd_logit_fusion_forward_kl_top16_pooled", schedule="smopd", logit_fusion=True),
     Experiment("smopd_logit_fusion_reverse_kl_top16", schedule="smopd", reverse=True, logit_fusion=True),
 )
-EXPERIMENTS = {run.name: run for run in (*RUNS, *FUSION_RUNS)}
+FULL_STEP_RUNS = tuple(
+    Experiment(f"{schedule}_forward_kl_full_vocab", schedule=schedule, k=None)
+    for schedule in ("random_step", "alternating_step")
+)
+EXPERIMENTS = {run.name: run for run in (*RUNS, *FUSION_RUNS, *FULL_STEP_RUNS)}
 ACCURACY, FORMAT, BOTH = 0, 1, 2
 
 

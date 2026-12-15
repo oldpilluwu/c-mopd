@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from .distill import LocalTeachers
 from .experiments import BOTH, EXPERIMENTS, FUSION_RUNS, assignment
 from .run import ROOT, prepare, teacher_paths
+from .variance import routing_variance
 
 
 def compare(gradients, seed, draws=(1, 2, 8, 32, 128, 512)):
@@ -59,6 +60,75 @@ def probe(student, teachers, ids, response_length, parameter):
     return torch.stack(estimates)
 
 
+def sample(student, tokenizer, messages, device, seed, smoke):
+    prompt = tokenizer.apply_chat_template(
+        messages, add_generation_prompt=True, return_dict=True, return_tensors="pt"
+    ).to(device)
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        ids = student.generate(
+            **prompt, do_sample=True, top_p=1.0, top_k=0, temperature=1.0, max_new_tokens=128 if smoke else 1024
+        )[0]
+    return ids, len(ids) - prompt.input_ids.size(1)
+
+
+def variance_report(student, tokenizer, teachers, prompts, parameter, device, args, root):
+    """Compute exact moments for each group of eight and the combined batch."""
+    rank = dist.get_rank()
+    source = args.seed if args.teacher_seed is None else args.teacher_seed
+    report = {
+        "seed": args.seed,
+        "teacher_seed": source,
+        "objective": teachers.experiment.name,
+        "parameter": "model.norm.weight",
+        "prompts": [],
+    }
+    batches = []
+    total = 0
+    for offset in range(args.prompt_count):
+        index = args.prompt_index + offset
+        ids, length = sample(
+            student, tokenizer, prompts[index].as_py(), device, args.seed + rank + 8 * offset, args.smoke
+        )
+        local = probe(student, teachers, ids, length, parameter)
+        gathered = [torch.empty_like(local) for _ in range(8)]
+        dist.all_gather(gathered, local)
+        tokens = torch.tensor(length, device=device)
+        dist.all_reduce(tokens)
+        if rank == 0:
+            g = torch.stack(gathered).cpu()
+            batches.append(g)
+            total += tokens.item()
+            report["prompts"].append({"index": index, **routing_variance(g, tokens.item())})
+            print(f"Finished prompt {index}", flush=True)
+    if rank == 0:
+        report["batch"] = routing_variance(torch.cat(batches), total)
+        root.mkdir(parents=True, exist_ok=True)
+        file = root / f"variance_prompt_{args.prompt_index}_count_{args.prompt_count}_teachers_{source}.json"
+        file.write_text(json.dumps(report, indent=2, allow_nan=False))
+        print(file, json.dumps(report["batch"], indent=2), flush=True)
+        if args.wandb:
+            import wandb
+
+            with wandb.init(
+                project=os.getenv("WANDB_PROJECT", "cmopd"),
+                group=f"variance-seed-{args.seed}",
+                name=file.stem,
+                config={"teacher_seed": source, "seed": args.seed, "smoke": args.smoke},
+            ) as run:
+                batch = report["batch"]
+                metrics = {
+                    f"{schedule}/{name}": value
+                    for schedule in ("smopd", "rollout_balanced", "random_step")
+                    for name, value in batch[schedule].items()
+                }
+                phases = batch["alternating_step"]
+                metrics["alternating_step/phase_dispersion_trace"] = phases["phase_dispersion_trace"]
+                metrics["alternating_step/cycle_relative_mse"] = phases["cycle_average"]["relative_mse"]
+                run.log(metrics)
+                run.save(str(file.resolve()), base_path=str(root.resolve()), policy="now")
+
+
 def main():
     import pyarrow.parquet as pq
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -70,8 +140,16 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "checkpoints/cmopd")
     parser.add_argument("--data", type=Path, default=ROOT / "data/rlla_4k")
     parser.add_argument("--smoke", action="store_true")
-    parser.add_argument("--fusion", action="store_true", help="Include all four fusion variants in a separate report")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fusion", action="store_true", help="Include all four fusion variants in a separate report")
+    mode.add_argument("--variance", action="store_true", help="Full forward KL routing variance on frozen responses")
+    parser.add_argument("--prompt-count", type=int, default=1, help="Consecutive prompts per variance batch")
+    parser.add_argument("--wandb", action="store_true", help="Back up the variance JSON to W&B")
     args = parser.parse_args()
+    if args.prompt_count < 1 or args.prompt_index < 0:
+        parser.error("Use a nonnegative prompt index and positive prompt count")
+    if not args.variance and (args.prompt_count != 1 or args.wandb):
+        parser.error("--prompt-count and --wandb are for --variance")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl")
@@ -89,22 +167,15 @@ def main():
         student = AutoModelForCausalLM.from_pretrained(base, dtype=torch.float32, attn_implementation="sdpa")
         student = student.eval().requires_grad_(False).to(device)
         parameter = student.model.norm.weight.requires_grad_(True)
-        messages = pq.read_table(args.data / "train.parquet", columns=["prompt"])["prompt"][args.prompt_index].as_py()
-        prompt = tokenizer.apply_chat_template(
-            messages, add_generation_prompt=True, return_dict=True, return_tensors="pt"
-        ).to(device)
-        torch.manual_seed(args.seed + rank)
-        with torch.no_grad():
-            ids = student.generate(
-                **prompt,
-                do_sample=True,
-                top_p=1.0,
-                top_k=0,
-                temperature=1.0,
-                max_new_tokens=128 if args.smoke else 1024,
-            )[0]
-        length = len(ids) - prompt.input_ids.size(1)
+        prompts = pq.read_table(args.data / "train.parquet", columns=["prompt"])["prompt"]
+        if args.prompt_index + args.prompt_count > len(prompts):
+            raise ValueError("Prompt range exceeds the training split")
         teachers = LocalTeachers.load(paths, EXPERIMENTS["smopd_forward_kl_full_vocab"], 256, device)
+        if args.variance:
+            return variance_report(student, tokenizer, teachers, prompts, parameter, device, args, root)
+        ids, length = sample(
+            student, tokenizer, prompts[args.prompt_index].as_py(), device, args.seed + rank, args.smoke
+        )
         report = []
         objectives = ["smopd_forward_kl_full_vocab", "smopd_forward_kl_top16", "smopd_reverse_kl_top16"]
         if args.fusion:

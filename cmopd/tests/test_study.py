@@ -7,7 +7,7 @@ import torch
 
 from cmopd.diagnose import compare, probe
 from cmopd.distill import LocalTeachers, divergence
-from cmopd.experiments import EXPERIMENTS, FUSION_RUNS, RUNS, assignment
+from cmopd.experiments import EXPERIMENTS, FULL_STEP_RUNS, FUSION_RUNS, RUNS, assignment
 from cmopd.rlla import compute_score
 from cmopd.run import ROOT, overrides, parse_args
 from cmopd.worker import ColocatedLoss
@@ -52,7 +52,7 @@ def test_hydra_study():
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
 
-    assert len(RUNS) == 13 and len(FUSION_RUNS) == 4 and len(EXPERIMENTS) == 17
+    assert len(RUNS) == 13 and len(FUSION_RUNS) == 4 and len(EXPERIMENTS) == 19
     assert [r.name for r in RUNS if r.k is None] == [
         "smopd_forward_kl_full_vocab",
         "rollout_balanced_forward_kl_full_vocab",
@@ -77,7 +77,7 @@ def test_hydra_study():
 def test_global_routing():
     from tensordict import TensorDict
 
-    for run in RUNS[3:]:
+    for run in [*RUNS[3:], *FULL_STEP_RUNS]:
         for update in (0, 1, 11):
             parts = []
             for rank in range(8):
@@ -240,7 +240,7 @@ def test_fixed_student_diagnostic():
     torch.testing.assert_close(before, weight)
 
 
-@pytest.mark.parametrize("run", [*RUNS[3:], *FUSION_RUNS], ids=lambda r: r.name)
+@pytest.mark.parametrize("run", [*RUNS[3:], *FUSION_RUNS, *FULL_STEP_RUNS], ids=lambda r: r.name)
 def test_qwen_packed_loss_and_gradient(run):
     from transformers import Qwen2Config, Qwen2ForCausalLM
 

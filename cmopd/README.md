@@ -160,6 +160,41 @@ tokens. This constant drops out of the reverse KL student gradient. The
 equal-weight gradient gap for reverse logit fusion should therefore be near
 rounding error. The KL values themselves can differ.
 
+## Full-vocabulary step schedules and routing variance
+
+These two opt-in runs complete the full forward KL comparison. They leave the original
+study and fusion lists unchanged. Reuse the original seed-42, step-150 accuracy and
+format exports. On a new pod restore both exact Hugging Face revisions under
+`checkpoints/cmopd/study/seed_42/teacher_{accuracy,format}_gdpo/global_step_150/actor/huggingface/`.
+Set `WANDB_PROJECT` and `WANDB_ENTITY` to your original values.
+
+```bash
+source .venv/bin/activate
+python -m cmopd.run --full-step --teacher-seed 42 --seed 42
+bash cmopd/pod/train.sh full-step 42 43 44
+torchrun --standalone --nproc-per-node=8 -m cmopd.diagnose --variance --seed 42 --teacher-seed 42 --prompt-count 32 --wandb
+```
+
+The first command after activation prints a plan. The launcher runs
+`random_step_forward_kl_full_vocab` and `alternating_step_forward_kl_full_vocab`
+sequentially for each seed, with the same balanced GDPO anchor and 150 updates.
+For the standalone probe use an authenticated W&B environment or omit `--wandb`.
+It needs only the two teachers and base model. Run it before or after student training.
+
+The probe saves `variance_prompt_0_count_32_teachers_42.json` in the student seed directory.
+It reports each eight-rollout prompt and the joint 256-rollout batch separately. The joint
+calculation balances across the full batch, dividing summed gradients by the total response
+token count. With `--wandb` it logs the batch metrics and uploads the complete JSON file.
+
+The variance trace is the expected squared distance from the mean gradient over teacher
+assignments. Relative variance divides by the squared simultaneous gradient norm.
+Relative MSE adds the relative squared bias. Random-step and balanced moments are exact
+for these frozen rollouts. Alternation has zero randomness at a known phase, so compare
+its phase errors, phase dispersion and complete cycle average. The probe excludes the
+GDPO gradient, clipping, optimizer state and variability from resampling responses.
+The [larger study design and audit](SCALING.md) includes the proposed four- and
+eight-teacher settings. Only the moment calculations currently support arbitrary teacher counts.
+
 ## Fixed-student diagnostic
 
 After training the specialists, run the optional probe separately. Use the same `--output`, `--seed` and `--smoke` settings as the teacher runs.
