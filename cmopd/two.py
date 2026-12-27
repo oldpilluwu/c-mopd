@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Seed-42 two-teacher study on one eight-GPU pod. No teacher training or uploads."""
+"""Seed-42 two-teacher study on one four- or eight-GPU pod. No teacher training or uploads."""
 
 import argparse
 import csv
@@ -20,6 +20,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import mean
@@ -33,7 +34,7 @@ from .run import ROOT, export_path, overrides, parse_args, prepare, train, verif
 MODES = ("plan", "restore", "smoke", "preflight", "train", "probe", "eval", "all")
 
 
-def configure(output, smoke, wandb):
+def configure(output, smoke, wandb, gpus=8):
     options = ["--output", str(output), "--teacher-seed", "42"]
     if smoke:
         options.append("--smoke")
@@ -41,6 +42,7 @@ def configure(output, smoke, wandb):
         options.append("--wandb")
     args = parse_args(options)
     args.two_teacher = True
+    args.gpus = gpus
     args.group = f"two-{'smoke' if smoke else 'study'}-seed-42"
     args.models = output.resolve() / "models"
     args.base = args.models / "base"
@@ -66,7 +68,7 @@ def probe(args, name, student):
         "-m",
         "torch.distributed.run",
         "--standalone",
-        "--nproc-per-node=8",
+        f"--nproc-per-node={args.gpus}",
         "-m",
         "cmopd.probe",
         student,
@@ -76,16 +78,19 @@ def probe(args, name, student):
     ]
     if args.smoke:
         cmd.append("--smoke")
+    started = time.monotonic()
     subprocess.run(cmd, env=inference_env(), check=True)
+    elapsed = time.monotonic() - started
+    write_json(out / "timing.json", {"wall_seconds": elapsed, "gpus": args.gpus})
+    print(f"Gradient probe {name} finished in {elapsed / 60:.1f} minutes on {args.gpus} GPUs", flush=True)
 
 
 def evaluate(args, models, benchmarks):
-    visible = os.getenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")
-    if len(visible) != 8:
-        raise ValueError("Expected eight device IDs in CUDA_VISIBLE_DEVICES")
+    visible = os.getenv("CUDA_VISIBLE_DEVICES", ",".join(map(str, range(args.gpus)))).split(",")
+    if len(visible) != args.gpus:
+        raise ValueError(f"Expected {args.gpus} device IDs in CUDA_VISIBLE_DEVICES")
 
-    def evaluate_one(job):
-        device, (name, model) = job
+    def evaluate_one(device, name, model):
         out = args.root / "eval" / name
         pending = [b for b in benchmarks if not (out / b / "metrics.json").is_file()]
         if not pending:
@@ -98,16 +103,23 @@ def evaluate(args, models, benchmarks):
         env["CUDA_VISIBLE_DEVICES"] = device.strip()
         subprocess.run(cmd, env=env, check=True)
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(evaluate_one, zip(visible, models.items(), strict=False)))
+    # Each worker owns its GPU until all its models have exited.
+    items = list(models.items())
+
+    def evaluate_device(index):
+        for item in items[index :: args.gpus]:
+            evaluate_one(visible[index], *item)
+
+    with ThreadPoolExecutor(max_workers=args.gpus) as pool:
+        list(pool.map(evaluate_device, range(args.gpus)))
 
 
 def checkpoints(args, run):
     for step in [2] if args.smoke else [50, 100, 150]:
         model = export_path(args.root, run.name, step)
         verify_export(model)
-        for rank in range(8):
-            shard = model.parent / f"optim_world_size_8_rank_{rank}.pt"
+        for rank in range(args.gpus):
+            shard = model.parent / f"optim_world_size_{args.gpus}_rank_{rank}.pt"
             if not shard.is_file() or not shard.stat().st_size:
                 raise RuntimeError(f"Missing optimizer shard {shard}")
         yield step, model
@@ -208,8 +220,10 @@ def main(argv=None):
     if cli.mode != "restore":
         import torch
 
-        if torch.cuda.device_count() != 8:
-            raise SystemExit("Expected exactly eight visible GPUs")
+        args.gpus = torch.cuda.device_count()
+        if args.gpus not in (4, 8):
+            raise SystemExit(f"Expected four or eight visible GPUs, detected {args.gpus}")
+        print(f"Using {args.gpus} GPUs with eight responses per prompt", flush=True)
         if args.wandb and cli.mode not in ("probe", "preflight") and not os.getenv("WANDB_API_KEY"):
             raise SystemExit("Set WANDB_API_KEY or use --no-wandb")
     prepare(args.data)
@@ -219,7 +233,7 @@ def main(argv=None):
     if cli.mode == "restore":
         return
     if cli.mode == "all":
-        study(configure(cli.output, True, args.wandb), "smoke")
+        study(configure(cli.output, True, args.wandb, args.gpus), "smoke")
     study(args, cli.mode)
 
 

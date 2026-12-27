@@ -34,9 +34,10 @@ import flash_attn
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 
 print(f"torch {torch.__version__}, CUDA {torch.version.cuda}, vLLM {vllm.__version__}, W&B {wandb.__version__}")
-if torch.cuda.device_count() != 8:
-    raise SystemExit(f"Expected eight visible GPUs, detected {torch.cuda.device_count()}")
-for i in range(8):
+count = torch.cuda.device_count()
+if count not in (4, 8):
+    raise SystemExit(f"Expected four or eight visible GPUs, detected {count}")
+for i in range(count):
     with torch.cuda.device(i):
         torch.ones(1, device="cuda", dtype=torch.bfloat16).item()
 PY

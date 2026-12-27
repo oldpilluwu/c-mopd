@@ -131,7 +131,7 @@ def overrides(run, args):
         "trainer.default_local_dir": str(out),
         "trainer.logger": ["console", "file", "wandb"] if args.wandb else ["console", "file"],
         "trainer.nnodes": 1,
-        "trainer.n_gpus_per_node": 8,
+        "trainer.n_gpus_per_node": getattr(args, "gpus", 8),
         "trainer.total_training_steps": args.steps,
         "trainer.total_epochs": args.steps,
         "trainer.save_freq": min(args.steps, 25),

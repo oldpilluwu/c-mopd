@@ -240,7 +240,17 @@ def test_job_list(tmp_path):
         assert str(args.base) in " ".join(opts)
 
 
-def test_fresh_pod_and_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("count", [1, 32])
+def test_probe_invariant_across_device_counts(count):
+    expected = [(i // 8, 42 + i) for i in range(8 * count)]
+    for world in (4, 8):
+        jobs = [list(probe.probe_jobs(rank, world, count)) for rank in range(world)]
+        assert all(len(part) == count * 8 // world for part in jobs)
+        assert sorted(job for part in jobs for job in part) == expected
+
+
+@pytest.mark.parametrize("gpus", [4, 8])
+def test_fresh_pod_and_restart(tmp_path, monkeypatch, gpus):
     """Exercise real subprocess orchestration with synthetic checkpoints and scored rows."""
     from pathlib import Path
 
@@ -262,6 +272,9 @@ def test_fresh_pod_and_restart(tmp_path, monkeypatch):
         jobs.append(cmd[2])
         if cmd[2] == "verl.trainer.main_ppo":
             opts = {key: json.loads(value) for key, value in (o.split("=", 1) for o in cmd[3:])}
+            assert opts["trainer.n_gpus_per_node"] == gpus
+            assert opts["actor_rollout_ref.rollout.n"] == 8
+            assert opts["data.train_batch_size"] == (8 if opts["trainer.total_training_steps"] == 2 else 32)
             name = opts["trainer.experiment_name"]
             out = Path(opts["trainer.default_local_dir"])
             for step in range(
@@ -269,13 +282,16 @@ def test_fresh_pod_and_restart(tmp_path, monkeypatch):
             ):
                 path = export_path(out.parent, name, step)
                 weights(path)
-                for rank in range(8):
-                    (path.parent / f"optim_world_size_8_rank_{rank}.pt").write_bytes(b"optim")
+                for rank in range(gpus):
+                    (path.parent / f"optim_world_size_{gpus}_rank_{rank}.pt").write_bytes(b"optim")
         elif cmd[2] == "torch.distributed.run":
+            assert f"--nproc-per-node={gpus}" in cmd
             out = cmd[cmd.index("cmopd.probe") + 4]
             restore.write_json(out / "report.json", {})
         else:
             assert cmd[2] == "cmopd.evaluate" and len(env["CUDA_VISIBLE_DEVICES"]) == 1
+            if gpus == 4:
+                assert env["CUDA_VISIBLE_DEVICES"] in {"4", "5", "6", "7"}
             out = cmd[6]
             for benchmark in cmd[7:]:
                 if benchmark == "--smoke":
@@ -291,11 +307,14 @@ def test_fresh_pod_and_restart(tmp_path, monkeypatch):
 
     monkeypatch.setenv("HF_TOKEN", "test-token")
     monkeypatch.setenv("WANDB_API_KEY", "test-key")
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    if gpus == 4:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+    else:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(two.subprocess, "run", launch)
     monkeypatch.setattr(two, "prepare", lambda path: None)
     monkeypatch.setattr(two, "restore", lambda path: None)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: gpus)
     for _ in range(2):
         two.main(["all", "--output", str(tmp_path), "--no-wandb"])
     assert jobs.count("verl.trainer.main_ppo") == 10

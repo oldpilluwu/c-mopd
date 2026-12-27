@@ -4,7 +4,11 @@ Use this guide for the five seed-42 jobs. The older `train.sh` workflow trains n
 
 ## Start from an empty workspace
 
-Use one Linux x86-64 node with **eight visible GPUs**. The target is eight H200s and a host driver compatible with CUDA 13. Choose an image with Bash, NVIDIA access, Python 3 and pip or uv. Allow internet access for package wheels, Hugging Face and the ToolRL data on GitHub. Use a large shared memory allocation for Ray. I would reserve **at least 650 GB free** on persistent storage for software, caches, the smoke test and 15 full checkpoints. This is a planning estimate. Confirm available space after the smoke run.
+Use one Linux x86-64 node with **four or eight visible GPUs**. The target is four H200s and a host driver compatible with CUDA 13. Choose an image with Bash, NVIDIA access, Python 3 and pip or uv. Allow internet access for package wheels, Hugging Face and the ToolRL data on GitHub. Use a large shared memory allocation for Ray. I would reserve **at least 650 GB free** on persistent storage for software, caches, the smoke test and 15 full checkpoints. This is a planning estimate. Confirm available space after the smoke run.
+
+The launcher counts visible GPUs automatically. With four H200s, each training update still uses 256 responses across the node. Each GPU handles 64 responses through dynamic microbatches. Gradient probes draw two responses per prompt per GPU. Evaluation runs up to four models at once and queues the rest. Keep the same GPU count when resuming a training checkpoint.
+
+The YottaLabs PyTorch 2.9 / Python 3.11 / CUDA 12.8 image can supply the OS and basic tools. First run `nvidia-smi` and check the host driver. The locked project uses Python 3.12, PyTorch 2.14.0+cu130 and vLLM 0.34.0 in its own virtual environment. Use a [CUDA 13 compatible host driver](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html) from the 580 series or newer. Prefer a CUDA 13 development image if available to avoid conflicts with the system CUDA compiler. A different container alone cannot upgrade the host driver.
 
 Set `HF_TOKEN` as a pod secret with **read** access to both private repositories. Set `WANDB_API_KEY` for the project `c-mopd`. The script also accepts hidden interactive input. Use `--no-wandb` consistently to keep metrics local. You can set `WANDB_ENTITY` and `WANDB_PROJECT` if needed. Keep tokens out of command lines and source files.
 
@@ -36,7 +40,7 @@ Use the same launcher with one of these arguments. Running `all` automatically r
 | `plan` | Print the five jobs without installing software or using credentials. Requires Python 3.10 or newer. |
 | `restore` | Set up the pod, fetch the data and verify the three model exports. |
 | `smoke` | Two updates per job with eight prompts, 128-token responses, a short probe, replay on the full-forward jobs and six evaluation prompts per model. Results are isolated. |
-| `preflight` | Score the base and both teachers on all 80 RLLA prompts and run the base gradient probe. |
+| `preflight` | Score the base and both teachers on all 80 RLLA prompts and run the base gradient probe. Its elapsed time is in `probes/base_0/timing.json`. Multiply by 13 for a rough estimate of the probe portion of a full study. |
 | `train` | Run preflight and train all five jobs sequentially with checkpoint checks. |
 | `probe` | Analyze the base and saved distillation checkpoints. |
 | `eval` | Evaluate the base, both teachers and five final models and generate comparison files. |

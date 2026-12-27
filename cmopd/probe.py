@@ -168,14 +168,24 @@ def draw_curves(out, result):
     (out / "balanced.svg").write_text("\n".join([*svg, "</g></svg>"]))
 
 
-def summarize(out, world):
+def probe_jobs(rank, world, prompt_count):
+    """Keep the original eight seeds per prompt on both four- and eight-GPU nodes."""
+    if world not in (4, 8):
+        raise ValueError("Expected four or eight ranks")
+    for slot in range(rank, prompt_count * 8, world):
+        yield slot // 8, 42 + slot
+
+
+def summarize(out, world, prompt_count):
     rows = []
     for rank in range(world):
         rows.extend(torch.load(out / f"rank_{rank}.pt", map_location="cpu", weights_only=True))
     rows.sort(key=lambda r: r["seed"])
+    if [(r["prompt_index"], r["seed"]) for r in rows] != [(i // 8, 42 + i) for i in range(prompt_count * 8)]:
+        raise RuntimeError("Missing or duplicate probe rollouts")
     lengths = [r["response_length"] for r in rows]
     result = dict(
-        prompts=len(rows) // world,
+        prompts=prompt_count,
         rollouts=len(rows),
         response_tokens=sum(lengths),
         blocks=rows[0]["blocks"],
@@ -220,8 +230,9 @@ def main():
     )
     prompts = pq.read_table(args.data / "train.parquet", columns=["prompt"])["prompt"]
     rows = []
-    for index in range(1 if args.smoke else 32):
-        seed = 42 + rank + dist.get_world_size() * index
+    world = dist.get_world_size()
+    prompt_count = 1 if args.smoke else 32
+    for index, seed in probe_jobs(rank, world, prompt_count):
         ids, length = sample(student, tokenizer, prompts[index].as_py(), device, seed, args.smoke)
         grads, matched, checks = measure(student, teachers.models, ids, length, params, controls=index == 0)
         rows.append(
@@ -239,10 +250,9 @@ def main():
         )
     torch.save(rows, args.out / f"rank_{rank}.pt")
     dist.barrier()
-    world = dist.get_world_size()
     dist.destroy_process_group()
     if rank == 0:
-        summarize(args.out, world)
+        summarize(args.out, world, prompt_count)
 
 
 if __name__ == "__main__":
