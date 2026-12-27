@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Bootstrap an empty GPU pod from the source archive.
+set +x
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+mode="${1:-plan}"
+case "$mode" in
+    plan) exec python3 -m cmopd.two plan ;;
+    restore|smoke|preflight|train|probe|eval|all) shift ;;
+    *) echo "Usage: bash cmopd/pod/two.sh {plan|restore|smoke|preflight|train|probe|eval|all} [--no-wandb] [--output PATH]" >&2; exit 2 ;;
+esac
+export PATH="$PWD/.pod-tools/bin:$PATH"
+export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-500}"
+export UV_LINK_MODE=copy
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$PWD/.cache/uv}"
+export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$PWD/.cache/python}"
+export HF_HOME="${HF_HOME:-$PWD/.cache/huggingface}"
+export WANDB_PROJECT="${WANDB_PROJECT:-c-mopd}"
+export RAY_ADDRESS=local
+if [[ ! -x .venv/bin/python || ! -f .venv/.two-ready || uv.lock -nt .venv/.two-ready ]]; then
+    bash cmopd/pod/setup.sh
+    touch .venv/.two-ready
+fi
+if [[ ! -x .venv-bfcl/bin/python || ! -f .venv-bfcl/.two-ready ]]; then
+    (
+        unset WANDB_API_KEY HF_TOKEN HUGGING_FACE_HUB_TOKEN
+        uv venv --python 3.12 --allow-existing .venv-bfcl
+        uv pip install --python .venv-bfcl/bin/python 'bfcl-eval==2026.3.23' 'soundfile==0.14.0'
+        .venv-bfcl/bin/python -m cmopd.bfcl prompts >/dev/null
+        touch .venv-bfcl/.two-ready
+    )
+fi
+
+require_secret() {
+    local key="$1" value
+    if [[ -z "${!key:-}" ]]; then
+        [[ -t 0 ]] || { echo "Set $key as a pod secret." >&2; exit 1; }
+        read -rs -p "Enter $key (hidden): " value
+        printf '\n'
+        [[ -n "$value" ]] || { echo "Missing $key" >&2; exit 1; }
+        export "$key=$value"
+    fi
+}
+require_secret HF_TOKEN
+if [[ "$mode" != restore && "$mode" != probe && "$mode" != preflight && " $* " != *" --no-wandb "* ]]; then
+    require_secret WANDB_API_KEY
+fi
+source .venv/bin/activate
+exec python -m cmopd.two "$mode" "$@"

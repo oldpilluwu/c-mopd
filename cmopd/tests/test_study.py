@@ -1,3 +1,17 @@
+# Copyright 2026 Individual Contributor
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import itertools
 import json
 from types import SimpleNamespace
@@ -28,7 +42,7 @@ def test_sequential_launch_and_resume(tmp_path, monkeypatch):
         export.mkdir(parents=True)
         (export / "config.json").write_text("{}")
         (export / "model.safetensors.index.json").write_text('{"weight_map":{"lm_head":"shard.safetensors"}}')
-        (export / "shard.safetensors").touch()
+        (export / "shard.safetensors").write_bytes(b"x")
 
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
     monkeypatch.setattr(run, "prepare", lambda _: None)
@@ -52,7 +66,7 @@ def test_hydra_study():
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
 
-    assert len(RUNS) == 13 and len(FUSION_RUNS) == 4 and len(EXPERIMENTS) == 19
+    assert len(RUNS) == 13 and len(FUSION_RUNS) == 4 and len(EXPERIMENTS) == 21
     assert [r.name for r in RUNS if r.k is None] == [
         "smopd_forward_kl_full_vocab",
         "rollout_balanced_forward_kl_full_vocab",
@@ -240,7 +254,7 @@ def test_fixed_student_diagnostic():
     torch.testing.assert_close(before, weight)
 
 
-@pytest.mark.parametrize("run", [*RUNS[3:], *FUSION_RUNS, *FULL_STEP_RUNS], ids=lambda r: r.name)
+@pytest.mark.parametrize("run", [r for r in EXPERIMENTS.values() if r.schedule], ids=lambda r: r.name)
 def test_qwen_packed_loss_and_gradient(run):
     from transformers import Qwen2Config, Qwen2ForCausalLM
 

@@ -2,7 +2,11 @@
 
 This study uses [verl at bb7ae42](https://github.com/verl-project/verl/tree/bb7ae42ac4a935d43973ac60b1470db97e08dc49) and the [SMOPD RLLA recipe](https://arxiv.org/html/2608.03092v2#A1). Run commands from the repository root. Training requires a single Linux node with eight visible H200s, a driver compatible with the locked CUDA stack, sufficient checkpoint space, and access to the Qwen model and ToolRL files or their local caches.
 
-## GPU pod quick start
+## Fresh pod for the seed-42 two-teacher experiments
+
+Use the [two-teacher pod guide](TWO_TEACHER.md) and `bash cmopd/pod/two.sh all` to restore the private specialists, run smoke checks and launch the five comparisons. The older commands below train new teachers.
+
+## Original study quick start
 
 Use a Linux pod with Git, Python 3 and pip or uv, a CUDA 13 compatible host driver, and a persistent volume with room for the model caches and checkpoints. Run setup in a directory on that volume. The scripts use one node with eight visible GPUs. If the GitHub repository is private, authenticate Git on the pod first.
 

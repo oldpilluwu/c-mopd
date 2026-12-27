@@ -1,3 +1,17 @@
+# Copyright 2026 Individual Contributor
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Plan by default. Use --execute inside the pinned verl training environment."""
 
 import argparse
@@ -45,9 +59,18 @@ def teacher_paths(root, teacher_seed, steps):
 
 
 def verify_export(path):
-    index = json.loads((path / "model.safetensors.index.json").read_text())
-    shards = set(index["weight_map"].values())
-    if not shards or not (path / "config.json").is_file() or not all((path / s).is_file() for s in shards):
+    index = path / "model.safetensors.index.json"
+    if not index.exists() and not (path / "model.safetensors").exists():
+        raise FileNotFoundError(f"Missing HF weights in {path}")
+    shards = set(json.loads(index.read_text())["weight_map"].values()) if index.exists() else {"model.safetensors"}
+    if (
+        not shards
+        or not (path / "config.json").is_file()
+        or not all(
+            Path(s).name == s and s.endswith(".safetensors") and (path / s).is_file() and (path / s).stat().st_size
+            for s in shards
+        )
+    ):
         raise RuntimeError(f"Incomplete HF export in {path}")
 
 
@@ -72,7 +95,7 @@ def overrides(run, args):
         "data.max_response_length": 128 if args.smoke else 1024,
         "data.filter_overlong_prompts": True,
         "data.truncation": "error",
-        f"{model}.path": "Qwen/Qwen2.5-1.5B-Instruct",
+        f"{model}.path": str(getattr(args, "base", "Qwen/Qwen2.5-1.5B-Instruct")),
         f"{model}.use_fused_kernels": False,
         f"{model}.enable_gradient_checkpointing": True,
         f"{model}.use_remove_padding": True,
@@ -120,6 +143,10 @@ def overrides(run, args):
         "ray_kwargs.ray_init.runtime_env.py_executable": sys.executable,
         "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH": str(out / "metrics.jsonl"),
     }
+    if getattr(args, "two_teacher", False):
+        opts["trainer.save_freq"] = min(args.steps, 50)
+        opts["trainer.max_actor_ckpt_to_keep"] = 3
+        opts["trainer.validation_data_dir"] = str(out / "validation")
     if run.schedule:
         params = {
             "experiment": run.name,
@@ -129,6 +156,10 @@ def overrides(run, args):
             "chunk_size": args.chunk_size,
             "coefficient": 1.0,
         }
+        if getattr(args, "two_teacher", False):
+            params["instrument"] = True
+            if run.k is None:
+                params["replay_dir"] = str(out / "replay")
         opts.update({f"+{actor}.cmopd.{k}": v for k, v in params.items()})
     return [f"{k}={json.dumps(v)}" for k, v in opts.items()]
 

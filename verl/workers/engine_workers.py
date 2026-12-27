@@ -413,6 +413,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):
+            if getattr(self.loss_fn, "replay_dir", None) and self.loss_fn.update in (0, 50, 100):
+                from cmopd.replay import replay
+
+                replay(self.engine, self.loss_fn, data)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
             # containing loss, model_output and metrics
             # for training, we only care about loss and metrics

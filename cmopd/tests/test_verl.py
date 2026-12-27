@@ -1,13 +1,29 @@
+# Copyright 2026 Individual Contributor
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """CPU tests with the actual verl config, GDPO estimator, anchor and metric classes."""
 
 from functools import partial
 
 import numpy as np
+import pytest
 import torch
 from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
+from cmopd.experiments import MATCHED_RUNS
 from cmopd.run import ROOT, RUNS, export_path, overrides, parse_args
 from cmopd.worker import ColocatedLoss
 from verl import DataProto
@@ -38,11 +54,13 @@ def test_specialist_and_anchor_advantages():
             assert out.batch["advantages"][2, 0] > 0
 
 
-def test_worker_backward(tmp_path):
+@pytest.mark.parametrize("experiment", [RUNS[3], *MATCHED_RUNS])
+def test_worker_backward(tmp_path, experiment):
     torch.set_num_threads(1)
     args = parse_args(["--output", str(tmp_path)])
+    args.two_teacher = True
     with initialize_config_dir(config_dir=str(ROOT / "verl/trainer/config"), version_base=None):
-        cfg = compose(config_name="ppo_trainer", overrides=overrides(RUNS[3], args))
+        cfg = compose(config_name="ppo_trainer", overrides=overrides(experiment, args))
         actor = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor)
     config = Qwen2Config(
         vocab_size=32,
@@ -80,5 +98,9 @@ def test_worker_backward(tmp_path):
     assert metrics["actor/accuracy_teacher_rows"].aggregate() == 2
     assert metrics["actor/format_teacher_rows"].aggregate() == 2
     assert metrics["actor/cmopd_kl"].aggregate() > 0
+    assert metrics["actor/format_teacher_tokens"].aggregate() == 3
+    if experiment.renormalize_both:
+        for role in ("student", "teacher"):
+            assert 0 < metrics[f"actor/cmopd_{role}_mass"].aggregate() < 1
     loss.backward()
     assert torch.isfinite(logits.grad).all() and logits.grad.norm() > 0

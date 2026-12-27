@@ -1,3 +1,17 @@
+# Copyright 2026 Individual Contributor
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Single source of truth for the sequential study and distributed teacher assignments."""
 
 from dataclasses import dataclass
@@ -12,7 +26,8 @@ class Experiment:
     reverse: bool = False
     k: int | None = 16
     logit_fusion: bool = False
-    combined_topk: bool = False  # Forward KL only, select after combining the full vocabulary.
+    combined_topk: bool = False  # Select after combining the full vocabulary.
+    renormalize_both: bool = False
 
 
 RUNS = [
@@ -38,7 +53,23 @@ FULL_STEP_RUNS = tuple(
     Experiment(f"{schedule}_forward_kl_full_vocab", schedule=schedule, k=None)
     for schedule in ("random_step", "alternating_step")
 )
-EXPERIMENTS = {run.name: run for run in (*RUNS, *FUSION_RUNS, *FULL_STEP_RUNS)}
+MATCHED_RUNS = tuple(
+    Experiment(
+        f"smopd_{direction}_kl_top16_combined_renorm",
+        schedule="smopd",
+        reverse=direction == "reverse",
+        combined_topk=True,
+        renormalize_both=True,
+    )
+    for direction in ("forward", "reverse")
+)
+EXPERIMENTS = {run.name: run for run in (*RUNS, *FUSION_RUNS, *FULL_STEP_RUNS, *MATCHED_RUNS)}
+TWO_TEACHER_RUNS = (
+    RUNS[2],
+    EXPERIMENTS["smopd_forward_kl_full_vocab"],
+    EXPERIMENTS["rollout_balanced_forward_kl_full_vocab"],
+    *MATCHED_RUNS,
+)
 ACCURACY, FORMAT, BOTH = 0, 1, 2
 
 

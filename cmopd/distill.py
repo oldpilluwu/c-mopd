@@ -1,3 +1,17 @@
+# Copyright 2026 Individual Contributor
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Local frozen Qwen teachers. Only the student's response predictions carry gradients."""
 
 import math
@@ -25,10 +39,30 @@ def _pooled_logits(teachers, k):
     return scores, candidates.gather(-1, keep)
 
 
+def matched_kl(student, teachers, experiment):
+    """Choose support once from the arithmetic mixture. Return KL and retained masses."""
+    if len(teachers) != 2:
+        raise ValueError("The matched comparison needs both teachers")
+    with torch.no_grad():
+        a, b = (t.float().log_softmax(-1) for t in teachers)
+        mixture = torch.logaddexp(a, b) - math.log(2)
+        # Stable ordering breaks ties by vocabulary ID, including ties at the cutoff.
+        ids = mixture.argsort(dim=-1, descending=True, stable=True)[:, : experiment.k].contiguous()
+        selected = mixture.gather(-1, ids)
+        log_q = selected.log_softmax(-1)
+        teacher_mass = selected.logsumexp(-1).exp()
+        student_mass = student.float().log_softmax(-1).gather(-1, ids).logsumexp(-1).exp()
+    log_p = student.gather(-1, ids).float().log_softmax(-1)
+    source, target = (log_p, log_q) if experiment.reverse else (log_q, log_p)
+    return (source.exp() * (source - target)).sum(-1), teacher_mass, student_mass
+
+
 def divergence(student: torch.Tensor, teachers: list[torch.Tensor], experiment: Experiment) -> torch.Tensor:
     """Per-position KL. Inputs are raw [tokens, vocab] logits, evaluated at temperature one."""
     if len(teachers) not in (1, 2) or any(t.shape != student.shape for t in teachers):
         raise ValueError("Each teacher must match the student's token and vocabulary dimensions")
+    if experiment.renormalize_both:
+        return matched_kl(student, teachers, experiment)[0]
     k = experiment.k
     student = student.float()
     with torch.no_grad():
@@ -115,9 +149,11 @@ class LocalTeachers:
     def _chunk(self, logits, teacher_ids, *states):
         with torch.no_grad():
             targets = [self.models[i].lm_head(h) for i, h in zip(teacher_ids, states, strict=True)]
+        if self.experiment.renormalize_both:
+            return tuple(v.sum() for v in matched_kl(logits, targets, self.experiment))
         return divergence(logits, targets, self.experiment).sum()
 
-    def loss_sum(self, logits, input_ids, response_mask, routes):
+    def loss_sum(self, logits, input_ids, response_mask, routes, stats=None):
         """Align packed student logits with the prefix *before* each valid response token."""
         if logits.ndim != 2 or input_ids.values().numel() != logits.shape[0]:
             raise ValueError("Expected unpadded, non-sequence-parallel packed LM logits")
@@ -147,7 +183,7 @@ class LocalTeachers:
             for index, part in enumerate(predictions.split(self.chunk_size)):
                 start = index * self.chunk_size
                 span = slice(start, start + self.chunk_size)
-                total = total + checkpoint(
+                result = checkpoint(
                     self._chunk,
                     part,
                     selected,
@@ -155,4 +191,10 @@ class LocalTeachers:
                     use_reentrant=False,
                     preserve_rng_state=False,
                 )
+                if self.experiment.renormalize_both:
+                    result, teacher_mass, student_mass = result
+                    if stats is not None:
+                        for name, value in (("teacher_mass", teacher_mass), ("student_mass", student_mass)):
+                            stats[name] = stats.get(name, 0) + value
+                total = total + result
         return total

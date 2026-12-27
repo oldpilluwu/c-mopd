@@ -8,15 +8,15 @@ if [[ "$(uname -s)" != Linux ]]; then
     exit 1
 fi
 
-if ! command -v git >/dev/null || ! command -v nvidia-smi >/dev/null; then
-    echo "The pod needs Git and access to the host NVIDIA driver." >&2
+if ! command -v nvidia-smi >/dev/null; then
+    echo "The pod needs access to the host NVIDIA driver." >&2
     exit 1
 fi
 nvidia-smi --query-gpu=index,name,driver_version,memory.total --format=csv
 df -h . /dev/shm
 
 if ! command -v uv >/dev/null; then
-    python3 -m pip install --disable-pip-version-check --target "$PWD/.pod-tools" 'uv==0.11.16'
+    python3 -m pip install --disable-pip-version-check --target "$PWD/.pod-tools" 'uv==0.14.0'
     export PATH="$PWD/.pod-tools/bin:$PATH"
 fi
 export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-500}"
@@ -42,4 +42,4 @@ for i in range(8):
 PY
 python -m pytest -q cmopd/tests
 python -m cmopd.run --prepare
-echo "Ready. Run bash cmopd/pod/train.sh smoke"
+echo "Environment ready."

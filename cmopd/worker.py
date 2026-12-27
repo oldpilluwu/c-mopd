@@ -1,3 +1,17 @@
+# Copyright 2026 Individual Contributor
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """FSDP actor loss adapter. No teacher Ray workers or dedicated GPUs."""
 
 import torch
@@ -13,6 +27,8 @@ class ColocatedLoss:
         self.experiment = EXPERIMENTS[params["experiment"]]
         self.seed = params["seed"]
         self.coefficient = params["coefficient"]
+        self.replay_dir = params.get("replay_dir")
+        self.instrument = params.get("instrument", False)
         if actor.loss_agg_mode != "token-mean" or actor.ulysses_sequence_parallel_size != 1:
             raise ValueError("Colocated OPD requires token-mean aggregation and sequence parallelism 1")
         if actor.use_fused_kernels or actor.pad_to_length:
@@ -23,6 +39,7 @@ class ColocatedLoss:
 
     def assign_teachers(self, data, update: int, rank: int, world_size: int):
         # Tag each row before dynamic microbatch packing, not inside the microbatch.
+        self.update = update
         size = data.shape[0]
         choices = assignment(self.experiment.schedule, size * world_size, update, self.seed)
         data["cmopd_route"] = torch.tensor(choices[rank * size : (rank + 1) * size], dtype=torch.long)
@@ -33,11 +50,27 @@ class ColocatedLoss:
         logits = model_output.pop("cmopd_logits")
         anchor, metrics = self.anchor(model_output=model_output, data=data, dp_group=dp_group)
         routes = data["cmopd_route"]
-        total = self.teachers.loss_sum(logits, data["input_ids"], data["response_mask"], routes)
+        stats = {}
+        timed = self.instrument and logits.is_cuda
+        if timed:
+            start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+            start.record()
+        total = self.teachers.loss_sum(logits, data["input_ids"], data["response_mask"], routes, stats)
+        if timed:
+            end.record()
+            end.synchronize()
+            metrics["actor/cmopd_forward_ms"] = Metric("sum", start.elapsed_time(end))
+        if self.instrument:
+            lengths = torch.stack([m.sum() for m in data["response_mask"].unbind()]).to(routes.device)
+        for key, value in stats.items():
+            metrics[f"actor/cmopd_{key}"] = Metric("sum", value * data["dp_size"] / max(1, data["batch_num_tokens"]))
         # verl sums microbatch losses; FSDP averages over ranks.
         kl = total * data["dp_size"] / max(1, data["batch_num_tokens"])
         metrics["actor/cmopd_kl"] = Metric("sum", kl.detach())
         for name, other in (("accuracy", FORMAT), ("format", ACCURACY)):
             count = (routes != other).sum() * data["dp_size"]
             metrics[f"actor/{name}_teacher_rows"] = Metric("sum", count)
+            if self.instrument:
+                tokens = lengths[routes != other].sum() * data["dp_size"]
+                metrics[f"actor/{name}_teacher_tokens"] = Metric("sum", tokens)
         return anchor + self.coefficient * kl, metrics
