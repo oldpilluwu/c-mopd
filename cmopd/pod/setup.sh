@@ -24,7 +24,8 @@ export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
 export UV_PROJECT_ENVIRONMENT="$PWD/.venv"
 uv sync --python 3.12 --frozen --all-packages --extra vllm --extra fsdp --extra test
 source .venv/bin/activate
-python - <<'PY'
+python - "${1:-}" <<'PY'
+import sys
 import torch
 import vllm
 import wandb
@@ -35,12 +36,17 @@ from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 
 print(f"torch {torch.__version__}, CUDA {torch.version.cuda}, vLLM {vllm.__version__}, W&B {wandb.__version__}")
 count = torch.cuda.device_count()
-if count not in (4, 8):
+if sys.argv[1] == "benchmarks":
+    if not count:
+        raise SystemExit("No visible CUDA devices")
+elif count not in (4, 8):
     raise SystemExit(f"Expected four or eight visible GPUs, detected {count}")
 for i in range(count):
     with torch.cuda.device(i):
         torch.ones(1, device="cuda", dtype=torch.bfloat16).item()
 PY
 python -m pytest -q cmopd/tests
-python -m cmopd.run --prepare
+if [[ "${1:-}" != benchmarks ]]; then
+    python -m cmopd.run --prepare
+fi
 echo "Environment ready."

@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 
+from .experiments import TWO_TEACHER_RUNS
 from .publish import MODEL_FILES
 from .run import verify_export
 
@@ -33,18 +34,23 @@ def write_json(path, value):
     temp.replace(path)
 
 
-def resolve(api, manifest):
+def student_repo(owner, name):
+    return f"{owner}/c-mopd-student-{name.replace('_', '-')}-seed-42"
+
+
+def resolve(api, manifest, students=False):
     """Resolve mutable tags just once. A resumed study must keep the same model IDs."""
     pinned = json.loads(manifest.read_text()) if manifest.exists() else {}
     owner = os.getenv("CMOPD_HF_OWNER", "oldpilluwu")
     models = {}
-    for role in ROLES:
+    roles = (*ROLES, *(r.name for r in TWO_TEACHER_RUNS)) if students else ROLES
+    for role in roles:
         old = pinned.get(role, {})
         repo = os.getenv(f"CMOPD_{role.upper()}_REPO") or old.get("repo")
         if role == "base":
             repo = BASE
         elif not repo:
-            repo = f"{owner}/c-mopd-teacher-{role}-seed-42"
+            repo = f"{owner}/c-mopd-teacher-{role}-seed-42" if role in ROLES else student_repo(owner, role)
         revision = os.getenv(f"CMOPD_{role.upper()}_REVISION") or old.get("revision", "main")
         info = api.model_info(repo, revision=revision, files_metadata=True)
         if not info.sha or (old and (info.sha != old["revision"] or repo != old["repo"])):
@@ -60,8 +66,8 @@ def resolve(api, manifest):
         if not {"config.json", "tokenizer.json", "tokenizer_config.json"} <= files.keys():
             raise ValueError(f"Incomplete tokenizer or config in {repo}")
         models[role] = {"repo": repo, "revision": info.sha, "files": files}
-    if len({m["repo"] for m in models.values()}) != 3:
-        raise ValueError("Use distinct base, accuracy and format repositories")
+    if len({m["repo"] for m in models.values()}) != len(roles):
+        raise ValueError("Use distinct model repositories")
     if pinned and pinned != models:
         raise ValueError("Model manifest mismatch. Use a new study directory.")
     write_json(manifest, models)
@@ -81,13 +87,13 @@ def check_model(path, spec):
     return json.loads((path / "config.json").read_text())
 
 
-def restore(directory):
+def restore(directory, students=False):
     from huggingface_hub import HfApi, snapshot_download
     from transformers import AutoTokenizer
 
     token = os.getenv("HF_TOKEN") or True  # also allow an existing hf auth login
     manifest = directory / "sources.json"
-    models = resolve(HfApi(token=token), manifest)
+    models = resolve(HfApi(token=token), manifest, students=students)
     paths = {}
     for role, spec in models.items():
         path = directory / role

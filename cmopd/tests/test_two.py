@@ -92,6 +92,9 @@ def test_restore_and_pinning(tmp_path, monkeypatch):
     assert models[2][0] == "oldpilluwu/c-mopd-teacher-format-seed-42"
     restore.restore(tmp_path)
     assert models[3:] == [(repo, "abc") for repo, _ in models[:3]]
+    full = restore.restore(tmp_path / "full", students=True)
+    assert len(full) == 8
+    assert ("oldpilluwu/c-mopd-student-baseline-balanced-gdpo-seed-42", "main") in models
     (paths["accuracy"] / "model.safetensors").write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="Corrupt"):
         restore.check_model(paths["accuracy"], json.loads((tmp_path / "sources.json").read_text())["accuracy"])

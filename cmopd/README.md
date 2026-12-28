@@ -2,6 +2,10 @@
 
 This study uses [verl at bb7ae42](https://github.com/verl-project/verl/tree/bb7ae42ac4a935d43973ac60b1470db97e08dc49) and the [SMOPD RLLA recipe](https://arxiv.org/html/2608.03092v2#A1). Run commands from the repository root. The new two-teacher study supports a single Linux node with four or eight visible H200s, a driver compatible with the locked CUDA stack, sufficient checkpoint space, and access to the Qwen model and ToolRL files or their local caches.
 
+## Evaluate the saved models
+
+Use the [API-Bank and BFCL guide](BENCHMARKS.md) to benchmark all eight models from Hugging Face or rescore the original BFCL archive on CPU.
+
 ## Fresh pod for the seed-42 two-teacher experiments
 
 Use the [two-teacher pod guide](TWO_TEACHER.md) and `bash cmopd/pod/two.sh all` to restore the private specialists, run smoke checks and launch the five comparisons. The older commands below train new teachers.

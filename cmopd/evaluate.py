@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from statistics import mean
 
+from . import api_bank
+from .bfcl import aggregate
 from .restore import write_json
 from .rlla import compute_score
 from .run import ROOT
@@ -41,9 +43,13 @@ def bfcl(*args):
 
 
 def prompts(data, benchmark, smoke):
-    if benchmark == "bfcl":
-        tasks = bfcl("prompts")
+    if benchmark == "api-bank":
+        return api_bank.tasks(data / "api-bank", smoke)
+    if benchmark in ("bfcl", "bfcl-v4"):
+        tasks = bfcl("prompts", *(["--full"] if benchmark == "bfcl-v4" else []))
         return list({r["category"]: r for r in reversed(tasks)}.values()) if smoke else tasks
+    if benchmark != "rlla":
+        raise ValueError(f"Unknown benchmark {benchmark}")
     import pyarrow.parquet as pq
 
     tasks = []
@@ -88,7 +94,7 @@ def prompt_metrics(scores):
             continue
         values = [s[key] for s in scores[1:]]
         metrics[f"{key}/greedy"] = float(greedy)
-        if isinstance(greedy, bool) and key != "invalid":
+        if isinstance(greedy, bool) and not key.endswith("invalid"):
             metrics[f"{key}/pass@8"] = float(any(values))
             metrics[f"{key}/avg@8"] = mean(values)
         else:
@@ -163,7 +169,10 @@ def evaluate(args, benchmark, llm):
     folder = args.out / benchmark
     folder.mkdir(parents=True, exist_ok=True)
     tasks = prompts(args.data, benchmark, args.smoke)
-    write_json(folder / "tasks.json", tasks)
+    task_file = folder / "tasks.json"
+    if task_file.exists() and json.loads(task_file.read_text()) != tasks:
+        raise ValueError(f"Prompt set changed in {folder}. Use a fresh output directory.")
+    write_json(task_file, tasks)
     limit = 128 if args.smoke else 1024
     raw = folder / "generations.jsonl"
     start = time.monotonic()
@@ -186,20 +195,36 @@ def evaluate(args, benchmark, llm):
             ),
         )
         temp.replace(raw)
+    score_rows(folder, benchmark, tasks, raw)
+
+
+def score_rows(folder, benchmark, tasks, raw):
     rows = list(map(json.loads, raw.read_text().splitlines()))
     if [r["id"] for r in rows] != [t["id"] for t in tasks]:
         raise ValueError("Inconsistent prompt order")
-    if benchmark == "bfcl":
-        scores = bfcl("score", raw)
+    for row, task in zip(rows, tasks, strict=True):
+        if row["category"] != task["category"] or len(row["answers"]) != 9:
+            raise ValueError(f"Invalid category or answer count for {row['id']}")
+    if benchmark in ("bfcl", "bfcl-v4"):
+        scores = bfcl("score", raw, *(["--full"] if benchmark == "bfcl-v4" else []))
     else:
-        scores = [[score_rlla(a, t["truth"]) for a in r["answers"]] for r, t in zip(rows, tasks, strict=True)]
+        scorer = api_bank.score if benchmark == "api-bank" else score_rlla
+        scores = [[scorer(a, t["truth"]) for a in r["answers"]] for r, t in zip(rows, tasks, strict=True)]
     for row, values in zip(rows, scores, strict=True):
         row.update(benchmark=benchmark, scores=values)
     groups = collect(rows)
     write_json(folder / "scores.json", rows)
     metrics = {k: mean(v.values()) for k, v in groups.items()}
+    if benchmark == "bfcl-v4":
+        aggregate(metrics)
     write_json(folder / "metrics.json", metrics)
-    print(args.model, benchmark, {k: v for k, v in metrics.items() if "/all/" in k}, flush=True)
+    print(
+        folder.parent.name,
+        benchmark,
+        {k: v for k, v in metrics.items() if "/all/" in k or "/combined/" in k},
+        flush=True,
+    )
+    return metrics
 
 
 def main():
@@ -208,7 +233,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "tokenizer", "data", "out"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("benchmarks", nargs="+", choices=("rlla", "bfcl"))
+    parser.add_argument("benchmarks", nargs="+", choices=("rlla", "bfcl", "bfcl-v4", "api-bank"))
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     llm = LLM(
