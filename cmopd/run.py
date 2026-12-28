@@ -229,7 +229,14 @@ def train(run, args, options, final, out):
         # The verl file logger truncates its destination on each restart.
         metrics.rename(out / f"metrics-{metrics.stat().st_mtime_ns}.jsonl")
     env = training_env(ROOT, out, args)
-    subprocess.run([sys.executable, "-m", "verl.trainer.main_ppo", *options], cwd=ROOT, env=env, check=True)
+    # Forward the transport setting to Ray explicitly. Keep runtime-only options
+    # out of overrides.json so failed runs can retry without changing the study.
+    command = [sys.executable, "-m", "verl.trainer.main_ppo", *options]
+    if "NCCL_NVLS_ENABLE" in env:
+        command.append(
+            f"+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_NVLS_ENABLE={json.dumps(env['NCCL_NVLS_ENABLE'])}"
+        )
+    subprocess.run(command, cwd=ROOT, env=env, check=True)
     verify_export(final)
     marker.touch()
 

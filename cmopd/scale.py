@@ -136,6 +136,10 @@ def main(argv=None):
     gpus = torch.cuda.device_count()
     if gpus not in (2, 4, 8):
         raise SystemExit(f"Expected two, four or eight visible GPUs, detected {gpus}")
+    if gpus == 2:
+        # Some two-GPU H200 allocations advertise NVLS but fail CUDA multicast binding.
+        nvls = os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+        print(f"Two-GPU 3B run: NCCL_NVLS_ENABLE={nvls}", flush=True)
     logging = cli.mode not in ("smoke", "probe") and not cli.no_wandb
     if logging and not os.getenv("WANDB_API_KEY"):
         raise SystemExit("Set WANDB_API_KEY or use --no-wandb")

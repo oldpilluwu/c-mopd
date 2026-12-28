@@ -88,11 +88,17 @@ def test_two_gpu_scale_and_resume(tmp_path, monkeypatch, compact):
         assert base_only == scale.BASE and path == directory / "models"
         weights(path / "base")
 
+    nvls = "0" if compact else "2"
+
     def launch(cmd, env, check, **kw):
+        assert env["NCCL_NVLS_ENABLE"] == nvls
         assert check and "HF_TOKEN" not in env and "WANDB_API_KEY" not in env
         if cmd[2] == "verl.trainer.main_ppo":
             config = {k: json.loads(v) for k, v in (o.split("=", 1) for o in cmd[3:])}
             out = Path(config["trainer.default_local_dir"])
+            key = "+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_NVLS_ENABLE"
+            assert config[key] == nvls
+            assert key not in (out / "overrides.json").read_text()
             jobs.append(out.name)
             assert config["actor_rollout_ref.model.path"] == str(directory / "models/base")
             steps = config["trainer.total_training_steps"]
@@ -130,6 +136,11 @@ def test_two_gpu_scale_and_resume(tmp_path, monkeypatch, compact):
     monkeypatch.setattr(scale.api_bank, "tasks", lambda path: [])
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    if compact:
+        monkeypatch.setenv("NCCL_NVLS_ENABLE", "2")
+        monkeypatch.delenv("NCCL_NVLS_ENABLE")
+    else:
+        monkeypatch.setenv("NCCL_NVLS_ENABLE", nvls)
     monkeypatch.setenv("HF_TOKEN", "fake")
     monkeypatch.setenv("WANDB_API_KEY", "fake")
     monkeypatch.setattr(two.subprocess, "run", launch)

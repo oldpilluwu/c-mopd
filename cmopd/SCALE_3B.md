@@ -24,6 +24,10 @@ For resumable training, omit `--weights-only` and budget roughly 1.5 TB for addi
 
 The public base model is downloaded once and pinned in `models/sources.json`. Set `CMOPD_3B_BASE_REVISION` before the first run to request a particular commit. Smoke is local only. Full training and evaluation use the W&B group `scale-3b-study-seed-42`. The launcher prompts for the W&B key if needed. Add `--no-wandb` to keep the entire run local. Uploading weights is a separate command.
 
+## Two-GPU initialization
+
+On two GPUs, the launcher defaults to `NCCL_NVLS_ENABLE=0` for the training workers and gradient probes. Some H200 pods fail during FSDP parameter synchronization with CUDA error 401 when NCCL tries to bind NVLink SHARP multicast memory. This setting disables [NVLink SHARP offload](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-nvls-enable) while keeping both GPUs active. An explicit environment setting takes precedence. If you encountered this error, export `NCCL_NVLS_ENABLE=0` and repeat the same command with the same flags. Keep the existing checkpoint directory.
+
 ## What runs
 
 1. Smoke trains each of eight jobs for two updates, checks probes and evaluates a small sample. The smoke tree has its own specialists. A failure stops the sequence.
