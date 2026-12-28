@@ -38,7 +38,7 @@ def student_repo(owner, name):
     return f"{owner}/c-mopd-student-{name.replace('_', '-')}-seed-42"
 
 
-def resolve(api, manifest, students=False, *, base_only=None):
+def resolve(api, manifest, students=False, *, base_only=None, sources=None):
     """Resolve mutable tags just once. A resumed study must keep the same model IDs."""
     pinned = json.loads(manifest.read_text()) if manifest.exists() else {}
     owner = os.getenv("CMOPD_HF_OWNER", "oldpilluwu")
@@ -48,6 +48,9 @@ def resolve(api, manifest, students=False, *, base_only=None):
         if students:
             raise ValueError("Cannot restore students for a base-only download")
         roles = ("base",)
+    if sources:
+        if students or base_only or tuple(sources) != ROLES:
+            raise ValueError("Explicit sources must specify base, accuracy and format in order")
     for role in roles:
         old = pinned.get(role, {})
         repo = os.getenv(f"CMOPD_{role.upper()}_REPO") or old.get("repo")
@@ -57,6 +60,9 @@ def resolve(api, manifest, students=False, *, base_only=None):
             repo = f"{owner}/c-mopd-teacher-{role}-seed-42" if role in ROLES else student_repo(owner, role)
         revision_key = "CMOPD_3B_BASE_REVISION" if base_only else f"CMOPD_{role.upper()}_REVISION"
         revision = os.getenv(revision_key) or old.get("revision", "main")
+        if sources:
+            repo, ref = sources[role]
+            revision = ref or old.get("revision", "main")
         info = api.model_info(repo, revision=revision, files_metadata=True)
         if not info.sha or (old and (info.sha != old["revision"] or repo != old["repo"])):
             raise ValueError(f"Changed {role} source. Use a new study directory.")
@@ -92,13 +98,13 @@ def check_model(path, spec):
     return json.loads((path / "config.json").read_text())
 
 
-def restore(directory, students=False, *, base_only=None):
+def restore(directory, students=False, *, base_only=None, sources=None):
     from huggingface_hub import HfApi, snapshot_download
     from transformers import AutoTokenizer
 
     token = os.getenv("HF_TOKEN") or (None if base_only else True)  # also allow an existing hf auth login
     manifest = directory / "sources.json"
-    models = resolve(HfApi(token=token), manifest, students=students, base_only=base_only)
+    models = resolve(HfApi(token=token), manifest, students=students, base_only=base_only, sources=sources)
     paths = {}
     for role, spec in models.items():
         path = directory / role

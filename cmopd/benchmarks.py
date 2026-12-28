@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import api_bank
 from .evaluate import collect, paired, prompts, score_rows
-from .experiments import STUDENT_REVERSE_RUNS, TWO_TEACHER_RUNS
+from .experiments import LOGIT_REVERSE, STUDENT_REVERSE_RUNS, TWO_TEACHER_RUNS
 from .restore import restore, write_json
 from .run import ROOT
 from .two import evaluate, publish_metrics
@@ -87,6 +87,9 @@ def summary(args, names, benches):
         (rev, control),
         (rev, "format"),
         (student_routed, student_sim),
+        (student_routed, LOGIT_REVERSE.name),
+        (LOGIT_REVERSE.name, student_sim),
+        (LOGIT_REVERSE.name, control),
         (student_sim, control),
         (student_routed, control),
     ]

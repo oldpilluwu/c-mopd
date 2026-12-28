@@ -51,32 +51,38 @@ def load(folder, model, benchmark, field):
     return items
 
 
-def compare(small, large, benchmark, field, repeats=2000):
-    """Resample the same prompts for all four model outputs, preserving category sizes."""
-    data = [load(folder, model, benchmark, field) for folder in (small, large) for model in (FULL, ROUTED)]
+def resample(data, benchmark, repeats):
+    """Pair all methods and seeds by item, preserving benchmark category weights."""
     keys = sorted(data[0])
     if any(d.keys() != data[0].keys() or any(d[k][:2] != data[0][k][:2] for k in keys) for d in data[1:]):
         raise ValueError("Prompt IDs, categories or sampling seeds differ")
     categories = np.array([data[0][key][0] for key in keys])
     scores = np.array([[d[key][2] for d in data] for key in keys], dtype=float)
     rng = np.random.default_rng(42)
-    means = np.zeros((4, len(STATS)))
-    draws = np.zeros((repeats, len(STATS)))
+    means = np.zeros((len(data), len(STATS)))
+    draws = np.zeros((repeats, *means.shape))
     for category in sorted(set(categories)):
         block = scores[categories == category]
         weight = bfcl.category_weight(category) if benchmark == "bfcl-v4" else len(block) / len(keys)
         means += weight * block.mean(axis=0)
-        change = (block[:, 3] - block[:, 2]) - (block[:, 1] - block[:, 0])
         for start in range(0, repeats, 100):
             part = draws[start : start + 100]
             ids = rng.integers(len(block), size=(len(part), len(block)))
-            part += weight * change[ids].mean(axis=1)
+            part += weight * block[ids].mean(axis=1)
+    return means, draws
+
+
+def compare(small, large, benchmark, field, repeats=2000):
+    """Resample the same prompts for all four model outputs, preserving category sizes."""
+    data = [load(folder, model, benchmark, field) for folder in (small, large) for model in (FULL, ROUTED)]
+    means, samples = resample(data, benchmark, repeats)
+    draws = (samples[:, 3] - samples[:, 2]) - (samples[:, 1] - samples[:, 0])
     lo, hi = np.quantile(draws, [0.025, 0.975], axis=0)
     for i, stat in enumerate(STATS):
         sm1, mo1, sm3, mo3 = means[:, i]
         yield dict(
             metric=f"{benchmark}/{field}/{stat}",
-            prompts=len(keys),
+            prompts=len(data[0]),
             smopd_1_5b=sm1,
             mopd_1_5b=mo1,
             gap_1_5b=mo1 - sm1,

@@ -39,7 +39,7 @@ count = torch.cuda.device_count()
 if sys.argv[1] == "benchmarks":
     if not count:
         raise SystemExit("No visible CUDA devices")
-elif sys.argv[1] == "scale3b":
+elif sys.argv[1] in ("scale3b", "extend"):
     if count not in (2, 4, 8):
         raise SystemExit(f"Expected two, four or eight visible GPUs, detected {count}")
 elif count not in (4, 8):
@@ -49,7 +49,7 @@ for i in range(count):
         torch.ones(1, device="cuda", dtype=torch.bfloat16).item()
 PY
 python -m pytest -q cmopd/tests
-if [[ "${1:-}" != benchmarks && "${1:-}" != scale3b ]]; then
+if [[ "${1:-}" != benchmarks && "${1:-}" != scale3b && "${1:-}" != extend ]]; then
     python -m cmopd.run --prepare
 fi
 echo "Environment ready."

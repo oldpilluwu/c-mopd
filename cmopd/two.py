@@ -34,8 +34,8 @@ from .run import ROOT, export_path, overrides, parse_args, prepare, train, verif
 MODES = ("plan", "restore", "smoke", "preflight", "train", "probe", "eval", "all")
 
 
-def configure(output, smoke, wandb, gpus=8):
-    options = ["--output", str(output), "--teacher-seed", "42"]
+def configure(output, smoke, wandb, gpus=8, *, seed=42):
+    options = ["--output", str(output), "--seed", str(seed), "--teacher-seed", "42"]
     if smoke:
         options.append("--smoke")
     if wandb:
@@ -43,7 +43,7 @@ def configure(output, smoke, wandb, gpus=8):
     args = parse_args(options)
     args.two_teacher = True
     args.gpus = gpus
-    args.group = f"two-{'smoke' if smoke else 'study'}-seed-42"
+    args.group = f"two-{'smoke' if smoke else 'study'}-seed-{seed}"
     args.models = output.resolve() / "models"
     args.base = args.models / "base"
     args.teachers = [args.models / "accuracy", args.models / "format"]

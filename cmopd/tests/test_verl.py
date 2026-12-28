@@ -23,7 +23,7 @@ from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
-from cmopd.experiments import MATCHED_RUNS, STUDENT_REVERSE_RUNS
+from cmopd.experiments import LOGIT_REVERSE, MATCHED_RUNS, STUDENT_REVERSE_RUNS
 from cmopd.run import ROOT, RUNS, export_path, overrides, parse_args
 from cmopd.worker import ColocatedLoss
 from verl import DataProto
@@ -54,7 +54,7 @@ def test_specialist_and_anchor_advantages():
             assert out.batch["advantages"][2, 0] > 0
 
 
-@pytest.mark.parametrize("experiment", [RUNS[3], *MATCHED_RUNS, *STUDENT_REVERSE_RUNS])
+@pytest.mark.parametrize("experiment", [RUNS[3], *MATCHED_RUNS, *STUDENT_REVERSE_RUNS, LOGIT_REVERSE])
 def test_worker_backward(tmp_path, experiment):
     torch.set_num_threads(1)
     args = parse_args(["--output", str(tmp_path)])

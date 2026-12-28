@@ -76,6 +76,7 @@ STUDENT_REVERSE_RUNS = (
     EXPERIMENTS["smopd_reverse_kl_top16"],
     EXPERIMENTS["rollout_balanced_reverse_kl_top16"],
 )
+LOGIT_REVERSE = EXPERIMENTS["smopd_logit_fusion_reverse_kl_top16"]
 ACCURACY, FORMAT, BOTH = 0, 1, 2
 
 
