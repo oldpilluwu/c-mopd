@@ -108,6 +108,8 @@ def test_two_gpu_scale_and_resume(tmp_path, monkeypatch, compact):
             i = cmd.index("--teachers")
             for teacher, run in zip(cmd[i + 1 : i + 3], scale.SPECIALISTS, strict=True):
                 assert teacher == export_path(out.parent.parent, run.name, 2 if "--smoke" in cmd else 150)
+            assert cmd[cmd.index("--matched-runs") + 1] == "smopd_forward_kl_top16_combined_renorm"
+            assert "smopd_reverse_kl_top16_combined_renorm" not in cmd
             probes.append(out)
             restore.write_json(out / "report.json", {})
         else:
@@ -133,20 +135,27 @@ def test_two_gpu_scale_and_resume(tmp_path, monkeypatch, compact):
     monkeypatch.setattr(two.subprocess, "run", launch)
     common = ["--output", str(tmp_path), "--no-wandb"]
     flags = ["--weights-only"] if compact else []
-    # A seven-job manifest from the previous release can safely add the new pair.
-    with monkeypatch.context() as old:
-        old.setattr(scale, "STUDENTS", scale.TWO_TEACHER_RUNS)
-        old.setattr(scale, "JOBS", (*scale.SPECIALISTS, *scale.TWO_TEACHER_RUNS))
+    scale.main(["all", *common, *flags])
+    # Reuse finished jobs from both earlier manifests without scheduling the removed run.
+    for legacy in (scale.TWO_TEACHER_RUNS, (*scale.TWO_TEACHER_RUNS, *scale.STUDENT_REVERSE_RUNS)):
+        for split in ("smoke", "study"):
+            path = directory / split / "seed_42/design.json"
+            design = json.loads(path.read_text())
+            design["jobs"] = [r.name for r in (*scale.SPECIALISTS, *legacy)]
+            restore.write_json(path, design)
         scale.main(["all", *common, *flags])
-    for mode in ("all", "all", "probe", "eval"):
+    for mode in ("probe", "eval"):
         scale.main([mode, *common, *flags])
-    assert jobs == [r.name for r in scale.JOBS[:-2]] * 2 + [r.name for r in scale.STUDENT_REVERSE_RUNS] * 2
-    assert len(probes) == 7 + 19
-    assert len(set(evals)) == len(evals) == 2 * 10 * 3
-    assert len(list(root.glob("eval/*/*/metrics.json"))) == 30
+    removed = "smopd_reverse_kl_top16_combined_renorm"
+    assert jobs == [r.name for r in scale.JOBS] * 2
+    assert removed not in jobs and len(jobs) == 16
+    assert len(probes) == 6 + 16
+    assert len(set(evals)) == len(evals) == 2 * 9 * 3
+    assert len(list(root.glob("eval/*/*/metrics.json"))) == 27
     pairs = json.loads((root / "paired.json").read_text())
     assert "rollout_balanced_reverse_kl_top16_minus_smopd_reverse_kl_top16" in pairs
-    assert "smopd_reverse_kl_top16_minus_smopd_reverse_kl_top16_combined_renorm" in pairs
+    assert all(removed not in name for name in pairs)
+    assert removed not in (root / "comparison.csv").read_text()
     assert (root / "comparison.csv").is_file()
     with pytest.raises(ValueError, match="Training design changed"):
         scale.main(["train", *common, *([] if compact else ["--weights-only"])])
@@ -155,7 +164,7 @@ def test_two_gpu_scale_and_resume(tmp_path, monkeypatch, compact):
     monkeypatch.setattr(scale, "hub_client", lambda: (None, "owner"))
     monkeypatch.setattr(scale, "upload_export", lambda api, repo, *args: uploads.append(repo))
     scale.main(["upload", *common])
-    assert len(set(uploads)) == 9 and all(repo.startswith("owner/c-mopd-3b-") for repo in uploads)
+    assert len(set(uploads)) == 8 and all(repo.startswith("owner/c-mopd-3b-") for repo in uploads)
 
 
 def test_paired_change_and_bfcl_weights(monkeypatch):

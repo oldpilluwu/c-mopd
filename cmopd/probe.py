@@ -97,12 +97,12 @@ def blocks(student):
     return {k: p.requires_grad_(True) for k, p in params.items()}
 
 
-def measure(student, teachers, ids, length, params, controls=False):
+def measure(student, teachers, ids, length, params, controls=False, matched_runs=MATCHED_RUNS):
     logits = student(ids[None], use_cache=False, logits_to_keep=length + 1).logits[0, -length - 1 : -1]
     with torch.no_grad():
         a, b = [t(ids[None], use_cache=False, logits_to_keep=length + 1).logits[0, -length - 1 : -1] for t in teachers]
         matched = {}
-        for run in MATCHED_RUNS:
+        for run in matched_runs:
             kl, q, p = matched_kl(logits, [a, b], run)
             matched[run.name] = torch.stack([kl.sum(), q.sum(), p.sum()]).cpu()
 
@@ -193,9 +193,9 @@ def summarize(out, world, prompt_count):
     )
     for name in OBJECTIVES:
         result[name] = curves(torch.stack([r["gradients"][name] for r in rows]), lengths)
-    for run in MATCHED_RUNS:
-        values = torch.stack([r["matched"][run.name] for r in rows]).double().sum(0) / sum(lengths)
-        result[run.name] = dict(zip(("kl", "teacher_mass", "student_mass"), values.tolist(), strict=True))
+    for name in rows[0]["matched"]:
+        values = torch.stack([r["matched"][name] for r in rows]).double().sum(0) / sum(lengths)
+        result[name] = dict(zip(("kl", "teacher_mass", "student_mass"), values.tolist(), strict=True))
     draw_curves(out, result)
     write_json(out / "report.json", result)
 
@@ -208,8 +208,10 @@ def main():
     for name in ("student", "models", "data", "out"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--teachers", nargs=2, type=Path, metavar=("ACCURACY", "FORMAT"))
+    parser.add_argument("--matched-runs", nargs="*", choices=[r.name for r in MATCHED_RUNS])
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
+    matched_runs = [r for r in MATCHED_RUNS if args.matched_runs is None or r.name in args.matched_runs]
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
@@ -235,7 +237,9 @@ def main():
     prompt_count = 1 if args.smoke else 32
     for index, seed in probe_jobs(rank, world, prompt_count):
         ids, length = sample(student, tokenizer, prompts[index].as_py(), device, seed, args.smoke)
-        grads, matched, checks = measure(student, teachers.models, ids, length, params, controls=index == 0)
+        grads, matched, checks = measure(
+            student, teachers.models, ids, length, params, controls=index == 0, matched_runs=matched_runs
+        )
         rows.append(
             dict(
                 prompt_index=index,

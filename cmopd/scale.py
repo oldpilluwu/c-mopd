@@ -27,7 +27,7 @@ from .run import ROOT, export_path, overrides, prepare, teacher_paths, train, ve
 
 BASE = "Qwen/Qwen2.5-3B-Instruct"
 SPECIALISTS = tuple(RUNS[:2])
-STUDENTS = (*TWO_TEACHER_RUNS, *STUDENT_REVERSE_RUNS)
+STUDENTS = tuple(r for r in TWO_TEACHER_RUNS if not r.reverse) + STUDENT_REVERSE_RUNS
 JOBS = (*SPECIALISTS, *STUDENTS)
 BENCHES = ("rlla", *benchmarks.BENCHMARKS)
 MODES = ("plan", "smoke", "teachers", "train", "probe", "eval", "all", "upload")
@@ -87,9 +87,10 @@ def run_stage(args, mode):
         )
         if manifest.exists():
             previous = json.loads(manifest.read_text())
-            # The first 3B release had the same settings and just the original five students.
+            # Accept both earlier 3B job lists without changing any training settings.
             original = [r.name for r in (*SPECIALISTS, *TWO_TEACHER_RUNS)]
-            if previous not in (design, dict(design, jobs=original)):
+            extended = original + [r.name for r in STUDENT_REVERSE_RUNS]
+            if previous not in (design, dict(design, jobs=original), dict(design, jobs=extended)):
                 raise ValueError(f"Training design changed in {manifest}. Use a new output directory.")
         write_json(manifest, design)
     for run, path in zip(SPECIALISTS, args.teachers, strict=True):
@@ -124,7 +125,7 @@ def main(argv=None):
         for run in JOBS:
             print(f"{run.name}: 150 updates, 32 prompts x 8, GDPO {run.weights}")
         print("Reverse KL pair: student top 16, renormalized. SMOPD mixes probabilities, MOPD routes per rollout.")
-        print("19 gradient probes, 12 replays, 10 models x RLLA / API-Bank / BFCL v4 AST. No automatic uploads.")
+        print("16 gradient probes, 12 replays, 9 models x RLLA / API-Bank / BFCL v4 AST. No automatic uploads.")
         return
     if cli.mode == "upload":
         publish(configure(directory, cli.mode, 0, False, False))

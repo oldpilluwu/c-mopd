@@ -57,7 +57,7 @@ def inference_env():
     return env
 
 
-def probe(args, name, student):
+def probe(args, name, student, students=TWO_TEACHER_RUNS):
     out = args.root / "probes" / name
     if (out / "report.json").is_file():
         return
@@ -77,6 +77,8 @@ def probe(args, name, student):
         out,
         "--teachers",
         *args.teachers,
+        "--matched-runs",
+        *(run.name for run in students if run.renormalize_both),
     ]
     if args.smoke:
         cmd.append("--smoke")
@@ -188,7 +190,7 @@ def study(args, mode, *, students=TWO_TEACHER_RUNS, final_eval=None):
                 flush=True,
             )
     if mode != "eval":
-        probe(args, "base_0", args.base)
+        probe(args, "base_0", args.base, students)
     if mode == "preflight":
         return
     for run in students:
@@ -198,7 +200,7 @@ def study(args, mode, *, students=TWO_TEACHER_RUNS, final_eval=None):
         if mode != "eval":
             for step, path in checkpoints(args, run):
                 if run.schedule and mode != "train":
-                    probe(args, f"{run.name}_{step}", path)
+                    probe(args, f"{run.name}_{step}", path, students)
     if mode in ("smoke", "all", "eval"):
         if final_eval is not None:
             final_eval(args, models)

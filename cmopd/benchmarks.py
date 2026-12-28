@@ -87,8 +87,6 @@ def summary(args, names, benches):
         (rev, control),
         (rev, "format"),
         (student_routed, student_sim),
-        (student_sim, rev),
-        (student_routed, rev),
         (student_sim, control),
         (student_routed, control),
     ]

@@ -18,7 +18,7 @@ set -o pipefail
 bash cmopd/pod/two.sh scale3b all --weights-only 2>&1 | tee -a logs/scale3b.log
 ```
 
-**Choose storage mode before starting.** The command above stores Hugging Face exports at every measurement step. Allow roughly 300–350 GB free for the experiment after environment setup. This estimate includes 36 exports across smoke and study, the base weights and diagnostics. Completed training jobs are skipped on restart. With `--weights-only`, an interrupted job restarts at step zero. The replays still measure live optimizer updates.
+**Choose storage mode before starting.** The command above stores Hugging Face exports at every measurement step. Allow roughly 300–350 GB free for the experiment after environment setup. This estimate includes 32 exports across smoke and study, the base weights and diagnostics. Completed training jobs are skipped on restart. With `--weights-only`, an interrupted job restarts at step zero. The replays still measure live optimizer updates.
 
 For resumable training, omit `--weights-only` and budget roughly 1.5 TB for additional FSDP and AdamW checkpoints. These are planning estimates. Check actual space after smoke. Keep the same training settings, output path and GPU count on restart. The training manifest guards against switching checkpoint modes mid-study. Use `--output /path/to/volume` to change the parent of `two-teacher-3b`.
 
@@ -26,14 +26,14 @@ The public base model is downloaded once and pinned in `models/sources.json`. Se
 
 ## What runs
 
-1. Smoke trains each of nine jobs for two updates, checks probes and evaluates a small sample. The smoke tree has its own specialists. A failure stops the sequence.
+1. Smoke trains each of eight jobs for two updates, checks probes and evaluates a small sample. The smoke tree has its own specialists. A failure stops the sequence.
 2. The study trains two new specialists from the [3B base](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct) with accuracy/format weights of 90/10 and 10/90. Both use the same verified ToolRL RLLA data as the smaller run.
-3. All seven students start from the same base. The original five are balanced GDPO, full forward KL SMOPD, full forward KL rollout-balanced MOPD, and SMOPD with forward or reverse KL over the mixed teachers' top 16 tokens. Two additional students compare reverse KL using the student's top 16.
+3. All six students start from the same base. They cover balanced GDPO, full forward KL with SMOPD and rollout-balanced MOPD, forward KL SMOPD over the mixed teachers' top 16 tokens, and the two student-selected reverse KL runs below.
 4. Each study job uses seed 42, 150 updates, a learning rate of 1e-6, 32 prompts and eight responses per update. Each of two GPUs handles 128 responses with dynamic microbatches. The distillation loss averages over valid response tokens.
-5. Gradient probes measure the initial model and the six distilled students at steps 50, 100 and 150. Two GPUs divide the same 256 sample seeds between them. Twelve clipping and AdamW comparisons cover the full forward and student-selected reverse pairs at updates 0, 50 and 100.
-6. All ten models receive greedy, avg@8 and pass@8 evaluations on RLLA (80), API-Bank (597) and BFCL v4 AST (2,501). [Benchmark definitions](BENCHMARKS.md) apply. Semantic judging remains optional.
+5. Gradient probes measure the initial model and the five distilled students at steps 50, 100 and 150. Two GPUs divide the same 256 sample seeds between them. Twelve clipping and AdamW comparisons cover the full forward and student-selected reverse pairs at updates 0, 50 and 100.
+6. All nine models receive greedy, avg@8 and pass@8 evaluations on RLLA (80), API-Bank (597) and BFCL v4 AST (2,501). [Benchmark definitions](BENCHMARKS.md) apply. Semantic judging remains optional.
 
-For separate stages, replace `all` with `smoke`, `teachers`, `train`, `probe` or `eval`. Training includes teacher jobs and an initial probe. Follow standalone training with `probe` and `eval` for the remaining measurements. Running `all` again reuses completed work. An existing seven-job 3B manifest can be extended with the two new jobs using the same settings.
+For separate stages, replace `all` with `smoke`, `teachers`, `train`, `probe` or `eval`. Training includes teacher jobs and an initial probe. Follow standalone training with `probe` and `eval` for the remaining measurements. Running `all` again reuses completed work. Earlier seven- and nine-job 3B manifests can be reused with the same settings. Old files remain on disk and can raise the file counts below. The new comparison only includes the current models.
 
 ## Reverse KL with student-selected tokens
 
@@ -43,20 +43,19 @@ At each response position, take the 16 highest logits from the current student. 
 |---|---|---|
 | `smopd_reverse_kl_top16` | Student | Equal mean of both teachers' full probability distributions |
 | `rollout_balanced_reverse_kl_top16` | Student | One teacher per rollout, balanced across the global batch |
-| `smopd_reverse_kl_top16_combined_renorm` | Mixed teachers | Equal mean of both teachers' full probability distributions |
 
-The first two rows isolate teacher routing under the same selection rule. The first and third isolate the selection rule under simultaneous SMOPD. The second and third change both factors. The teacher mixture is arithmetic, so averaging single-teacher reverse KL gradients need not recover the simultaneous gradient. The probe measures this difference on fixed student prefixes.
+These runs isolate teacher routing under the same token selection rule. The teacher mixture is arithmetic, so averaging single-teacher reverse KL gradients need not recover the simultaneous gradient. The probe measures this difference on fixed student prefixes.
 
-Read `rollout_balanced_reverse_kl_top16_minus_smopd_reverse_kl_top16` in `paired.json` for the first comparison. The existing 1.5B benchmark has only the third reverse-KL row, so `scaling.csv` continues to compare the full forward pair across sizes.
+Read `rollout_balanced_reverse_kl_top16_minus_smopd_reverse_kl_top16` in `paired.json` for this comparison. The existing 1.5B study lacks the student-selected pair, so `scaling.csv` continues to compare the full forward pair across sizes.
 
 ## Verify and compare
 
 ```bash
 ROOT=checkpoints/two-teacher-3b/study/seed_42
-find "$ROOT" -name completed | wc -l                # 9
-find "$ROOT/probes" -name report.json | wc -l      # 19
+find "$ROOT" -name completed | wc -l                # 8
+find "$ROOT/probes" -name report.json | wc -l      # 16
 find "$ROOT" -name comparison.json | wc -l         # 12
-find "$ROOT/eval" -name metrics.json | wc -l       # 30
+find "$ROOT/eval" -name metrics.json | wc -l       # 27
 ls -lh "$ROOT"/{comparison.csv,paired.json}
 .venv/bin/python -m cmopd.scale_compare checkpoints/benchmarks/study/both "$ROOT"
 ```
@@ -72,11 +71,11 @@ tar -czf /workspace/scale3b-results.tar.gz --exclude='*.pt' --exclude='*.safeten
   --exclude='wandb' --exclude='huggingface' -C checkpoints/two-teacher-3b models/sources.json study/seed_42
 ```
 
-Download this archive. It omits model weights, raw probe tensor dumps and optimizer states. For a separate private backup of the two final teachers and seven final students, use a Hugging Face write token with the intended account.
+Download this archive. It omits model weights, raw probe tensor dumps and optimizer states. For a separate private backup of the two final teachers and six final students, use a Hugging Face write token with the intended account.
 
 ```bash
 unset HF_TOKEN
 bash cmopd/pod/two.sh scale3b upload
 ```
 
-Verify nine upload receipts under the study directory before retiring the pod. Repository names start with `c-mopd-3b-`. The upload command checks repository privacy and file sizes. Training never publishes checkpoints automatically.
+Verify eight upload receipts under the study directory before retiring the pod. Repository names start with `c-mopd-3b-`. The upload command checks repository privacy and file sizes. Training never publishes checkpoints automatically.
