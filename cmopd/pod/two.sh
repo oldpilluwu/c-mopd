@@ -6,8 +6,16 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 mode="${1:-plan}"
 case "$mode" in
     plan) exec python3 -m cmopd.two plan ;;
+    scale3b)
+        shift
+        case "${1:-plan}" in
+            plan|--help|-h) exec python3 -m cmopd.scale "$@" ;;
+            smoke|teachers|train|probe|eval|all|upload) ;;
+            *) echo "Use scale3b {plan|smoke|teachers|train|probe|eval|all|upload}" >&2; exit 2 ;;
+        esac
+        ;;
     restore|smoke|preflight|train|probe|eval|benchmarks|all) shift ;;
-    *) echo "Usage: bash cmopd/pod/two.sh {plan|restore|smoke|preflight|train|probe|eval|benchmarks|all} [--no-wandb] [--output PATH]" >&2; exit 2 ;;
+    *) echo "Usage: bash cmopd/pod/two.sh {plan|scale3b|restore|smoke|preflight|train|probe|eval|benchmarks|all} [--no-wandb] [--output PATH]" >&2; exit 2 ;;
 esac
 export PATH="$PWD/.pod-tools/bin:$PATH"
 export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-500}"
@@ -41,6 +49,15 @@ require_secret() {
         export "$key=$value"
     fi
 }
+if [[ "$mode" == scale3b ]]; then
+    if [[ "$1" == upload ]]; then
+        require_secret HF_TOKEN
+    elif [[ "$1" != smoke && "$1" != probe && " $* " != *" --no-wandb "* ]]; then
+        require_secret WANDB_API_KEY
+    fi
+    source .venv/bin/activate
+    exec python -m cmopd.scale "$@"
+fi
 require_secret HF_TOKEN
 if [[ "$mode" != restore && "$mode" != probe && "$mode" != preflight && " $* " != *" --no-wandb "* ]]; then
     require_secret WANDB_API_KEY

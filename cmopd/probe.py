@@ -169,9 +169,9 @@ def draw_curves(out, result):
 
 
 def probe_jobs(rank, world, prompt_count):
-    """Keep the original eight seeds per prompt on both four- and eight-GPU nodes."""
-    if world not in (4, 8):
-        raise ValueError("Expected four or eight ranks")
+    """Keep the original eight seeds per prompt regardless of device count."""
+    if world not in (2, 4, 8):
+        raise ValueError("Expected two, four or eight ranks")
     for slot in range(rank, prompt_count * 8, world):
         yield slot // 8, 42 + slot
 
@@ -207,6 +207,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("student", "models", "data", "out"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--teachers", nargs=2, type=Path, metavar=("ACCURACY", "FORMAT"))
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
@@ -226,7 +227,7 @@ def main():
     )
     params = blocks(student)
     teachers = LocalTeachers.load(
-        [args.models / "accuracy", args.models / "format"], EXPERIMENTS[OBJECTIVES[0]], 256, device
+        args.teachers or [args.models / "accuracy", args.models / "format"], EXPERIMENTS[OBJECTIVES[0]], 256, device
     )
     prompts = pq.read_table(args.data / "train.parquet", columns=["prompt"])["prompt"]
     rows = []

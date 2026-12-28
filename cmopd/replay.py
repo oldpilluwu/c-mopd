@@ -113,13 +113,18 @@ def replay(engine, loss, data):
             optimizer, params, grads, engine.optimizer_config.clip_grad, engine.get_data_parallel_group()
         )
         if rank == 0:
+            source = "initial"
+            if loss.update:
+                checkpoint = Path(f"global_step_{loss.update}") / "actor"
+                shard = path.parent.parent / checkpoint / f"optim_world_size_{world}_rank_0.pt"
+                source = str(checkpoint) if shard.exists() else "in_memory"
             write_json(
                 path / "comparison.json",
                 dict(
                     pre_update_step=loss.update,
                     order=["simultaneous", "balanced", "complement"],
                     lr=[g["lr"] for g in optimizer.param_groups],
-                    optimizer_source=f"global_step_{loss.update}/actor" if loss.update else "initial",
+                    optimizer_source=source,
                     **metrics,
                 ),
             )

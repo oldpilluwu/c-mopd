@@ -76,18 +76,28 @@ def upload_teacher(api, owner, run, seed, export, out):
         raise ValueError("Only completed specialist teachers can be uploaded")
     role = "accuracy" if run == RUNS[0] else "format"
     repo_id = f"{owner}/c-mopd-teacher-{role}-seed-{seed}"
+    upload_export(api, repo_id, run, seed, export, out)
+
+
+def upload_export(api, repo_id, run, seed, export, out):
+    """Upload only the model files of a completed run to a private repository."""
+    if not (out / "completed").is_file():
+        raise ValueError("Only completed exports can be uploaded")
     receipt = out / "hf_upload.json"
     if receipt.exists():
         prior = json.loads(receipt.read_text())
         if prior["repo_id"] != repo_id:
-            raise RuntimeError("The teacher was already uploaded under a different Hugging Face account")
+            raise RuntimeError("The recorded upload targets a different Hugging Face repository")
         print(f"Already uploaded {repo_id} at {prior['revision']}", flush=True)
         return
 
-    index = json.loads((export / "model.safetensors.index.json").read_text())
-    shards = set(index["weight_map"].values())
-    if not shards or any(not re.fullmatch(r"model-[0-9]+-of-[0-9]+\.safetensors", s) for s in shards):
-        raise ValueError(f"Unexpected model shard names in {export}")
+    index = export / "model.safetensors.index.json"
+    if index.exists():
+        shards = set(json.loads(index.read_text())["weight_map"].values())
+        if not shards or any(not re.fullmatch(r"model-[0-9]+-of-[0-9]+\.safetensors", s) for s in shards):
+            raise ValueError(f"Unexpected model shard names in {export}")
+    else:
+        shards = {"model.safetensors"}
     names = shards | {name for name in MODEL_FILES if (export / name).is_file()}
     if not {"config.json", "tokenizer.json", "tokenizer_config.json"} <= names:
         raise ValueError(f"Missing model or tokenizer files in {export}")

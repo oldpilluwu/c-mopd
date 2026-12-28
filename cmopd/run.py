@@ -147,6 +147,10 @@ def overrides(run, args):
         opts["trainer.save_freq"] = min(args.steps, 50)
         opts["trainer.max_actor_ckpt_to_keep"] = 3
         opts["trainer.validation_data_dir"] = str(out / "validation")
+    if getattr(args, "weights_only", False):
+        opts[f"{actor}.checkpoint.save_contents"] = ["hf_model"]
+        opts[f"{actor}.checkpoint.load_contents"] = []
+        opts["trainer.resume_mode"] = "disable"
     if run.schedule:
         params = {
             "experiment": run.name,

@@ -246,7 +246,7 @@ def test_job_list(tmp_path):
 @pytest.mark.parametrize("count", [1, 32])
 def test_probe_invariant_across_device_counts(count):
     expected = [(i // 8, 42 + i) for i in range(8 * count)]
-    for world in (4, 8):
+    for world in (2, 4, 8):
         jobs = [list(probe.probe_jobs(rank, world, count)) for rank in range(world)]
         assert all(len(part) == count * 8 // world for part in jobs)
         assert sorted(job for part in jobs for job in part) == expected

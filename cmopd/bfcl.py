@@ -117,13 +117,23 @@ def score(text, record):
     return result
 
 
+def category_weight(category):
+    """Contribution of a category mean to the combined BFCL AST score."""
+    if category in LIVE:
+        return 0.5 * COUNTS[category] / sum(COUNTS[c] for c in LIVE)
+    if category in SIMPLE:
+        return 0.5 / (4 * len(SIMPLE))
+    if category in OTHER:
+        return 0.5 / 4
+    raise ValueError(f"Unknown BFCL category {category}")
+
+
 def aggregate(metrics):
     """BFCL AST summary following the category weighting in the TRL experiment."""
     for stat in ("greedy", "avg@8", "pass@8"):
         scores = {cat: metrics[f"bfcl-v4/{cat}/ast/{stat}"] for cat in COUNTS}
-        simple = mean(scores[c] for c in SIMPLE)
-        nonlive = mean([simple, *(scores[c] for c in OTHER)])
-        live = sum(COUNTS[c] * scores[c] for c in LIVE) / sum(COUNTS[c] for c in LIVE)
+        nonlive = 2 * sum(category_weight(c) * scores[c] for c in (*SIMPLE, *OTHER))
+        live = 2 * sum(category_weight(c) * scores[c] for c in LIVE)
         for name, value in (("non_live", nonlive), ("live", live), ("combined", mean([nonlive, live]))):
             metrics[f"bfcl-v4/{name}/ast/{stat}"] = value
 

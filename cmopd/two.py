@@ -75,6 +75,8 @@ def probe(args, name, student):
         args.models,
         args.data,
         out,
+        "--teachers",
+        *args.teachers,
     ]
     if args.smoke:
         cmd.append("--smoke")
@@ -115,10 +117,11 @@ def evaluate(args, models, benchmarks):
 
 
 def checkpoints(args, run):
+    shards = 0 if getattr(args, "weights_only", False) else args.gpus
     for step in [2] if args.smoke else [50, 100, 150]:
         model = export_path(args.root, run.name, step)
         verify_export(model)
-        for rank in range(args.gpus):
+        for rank in range(shards):
             shard = model.parent / f"optim_world_size_{args.gpus}_rank_{rank}.pt"
             if not shard.is_file() or not shard.stat().st_size:
                 raise RuntimeError(f"Missing optimizer shard {shard}")
@@ -169,7 +172,7 @@ def summarize(args, models):
     write_json(args.root / "paired.json", {f"{a}_minus_{b}": paired(groups[a], groups[b]) for a, b in comparisons})
 
 
-def study(args, mode):
+def study(args, mode, *, final_eval=None):
     initial = dict(base=args.base, accuracy=args.teachers[0], format=args.teachers[1])
     models = {**initial, **{r.name: export_path(args.root, r.name, args.steps) for r in TWO_TEACHER_RUNS}}
     if mode in ("smoke", "all", "preflight", "train"):
@@ -197,6 +200,9 @@ def study(args, mode):
                 if run.schedule and mode != "train":
                     probe(args, f"{run.name}_{step}", path)
     if mode in ("smoke", "all", "eval"):
+        if final_eval is not None:
+            final_eval(args, models)
+            return
         evaluate(args, models, ["rlla", "bfcl"])
         summarize(args, models)
         print("Results in", args.root, flush=True)
