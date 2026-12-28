@@ -4,7 +4,7 @@ This study uses [verl at bb7ae42](https://github.com/verl-project/verl/tree/bb7a
 
 ## Scale the two-teacher study to 3B
 
-Use the [3B scaling guide](SCALE_3B.md) for a fresh pair of 3B specialists, the five matched student runs and a paired comparison across model sizes. Start with `bash cmopd/pod/two.sh scale3b plan`. This workflow supports two, four or eight visible GPUs.
+Use the [3B scaling guide](SCALE_3B.md) for a fresh pair of 3B specialists, seven student runs including student-selected reverse KL, and a paired forward-KL comparison across model sizes. Start with `bash cmopd/pod/two.sh scale3b plan`. This workflow supports two, four or eight visible GPUs.
 
 ## Evaluate the saved models
 

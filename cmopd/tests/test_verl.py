@@ -23,7 +23,7 @@ from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
-from cmopd.experiments import MATCHED_RUNS
+from cmopd.experiments import MATCHED_RUNS, STUDENT_REVERSE_RUNS
 from cmopd.run import ROOT, RUNS, export_path, overrides, parse_args
 from cmopd.worker import ColocatedLoss
 from verl import DataProto
@@ -54,7 +54,7 @@ def test_specialist_and_anchor_advantages():
             assert out.batch["advantages"][2, 0] > 0
 
 
-@pytest.mark.parametrize("experiment", [RUNS[3], *MATCHED_RUNS])
+@pytest.mark.parametrize("experiment", [RUNS[3], *MATCHED_RUNS, *STUDENT_REVERSE_RUNS])
 def test_worker_backward(tmp_path, experiment):
     torch.set_num_threads(1)
     args = parse_args(["--output", str(tmp_path)])
@@ -95,10 +95,12 @@ def test_worker_backward(tmp_path, experiment):
     scores = logits.log_softmax(-1).gather(1, ids.values().roll(-1)[:, None]).squeeze(-1)
     output = {"cmopd_logits": logits, "log_probs": torch.nested.nested_tensor_from_jagged(scores, ids.offsets())}
     loss, metrics = worker(output, data)
-    assert metrics["actor/accuracy_teacher_rows"].aggregate() == 2
-    assert metrics["actor/format_teacher_rows"].aggregate() == 2
+    routed = experiment.schedule == "rollout_balanced"
+    assert metrics["actor/accuracy_teacher_rows"].aggregate() == (1 if routed else 2)
+    assert metrics["actor/format_teacher_rows"].aggregate() == (1 if routed else 2)
     assert metrics["actor/cmopd_kl"].aggregate() > 0
-    assert metrics["actor/format_teacher_tokens"].aggregate() == 3
+    tokens = sum(metrics[f"actor/{role}_teacher_tokens"].aggregate() for role in ("accuracy", "format"))
+    assert tokens == (3 if routed else 6)
     if experiment.renormalize_both:
         for role in ("student", "teacher"):
             assert 0 < metrics[f"actor/cmopd_{role}_mass"].aggregate() < 1

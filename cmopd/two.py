@@ -172,9 +172,9 @@ def summarize(args, models):
     write_json(args.root / "paired.json", {f"{a}_minus_{b}": paired(groups[a], groups[b]) for a, b in comparisons})
 
 
-def study(args, mode, *, final_eval=None):
+def study(args, mode, *, students=TWO_TEACHER_RUNS, final_eval=None):
     initial = dict(base=args.base, accuracy=args.teachers[0], format=args.teachers[1])
-    models = {**initial, **{r.name: export_path(args.root, r.name, args.steps) for r in TWO_TEACHER_RUNS}}
+    models = {**initial, **{r.name: export_path(args.root, r.name, args.steps) for r in students}}
     if mode in ("smoke", "all", "preflight", "train"):
         evaluate(args, initial, ["rlla"])
         for name in initial:
@@ -191,7 +191,7 @@ def study(args, mode, *, final_eval=None):
         probe(args, "base_0", args.base)
     if mode == "preflight":
         return
-    for run in TWO_TEACHER_RUNS:
+    for run in students:
         if mode in ("smoke", "all", "train"):
             print(f"Training {run.name} for {args.steps} updates", flush=True)
             train(run, args, overrides(run, args), models[run.name], args.root / run.name)

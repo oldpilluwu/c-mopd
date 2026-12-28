@@ -20,14 +20,15 @@ import os
 from pathlib import Path
 
 from . import api_bank, benchmarks, two
-from .experiments import RUNS, TWO_TEACHER_RUNS
+from .experiments import RUNS, STUDENT_REVERSE_RUNS, TWO_TEACHER_RUNS
 from .publish import hub_client, upload_export
 from .restore import restore, write_json
 from .run import ROOT, export_path, overrides, prepare, teacher_paths, train, verify_export
 
 BASE = "Qwen/Qwen2.5-3B-Instruct"
 SPECIALISTS = tuple(RUNS[:2])
-JOBS = (*SPECIALISTS, *TWO_TEACHER_RUNS)
+STUDENTS = (*TWO_TEACHER_RUNS, *STUDENT_REVERSE_RUNS)
+JOBS = (*SPECIALISTS, *STUDENTS)
 BENCHES = ("rlla", *benchmarks.BENCHMARKS)
 MODES = ("plan", "smoke", "teachers", "train", "probe", "eval", "all", "upload")
 
@@ -84,8 +85,12 @@ def run_stage(args, mode):
             jobs=[r.name for r in JOBS],
             benchmarks=list(BENCHES),
         )
-        if manifest.exists() and json.loads(manifest.read_text()) != design:
-            raise ValueError(f"Training design changed in {manifest}. Use a new output directory.")
+        if manifest.exists():
+            previous = json.loads(manifest.read_text())
+            # The first 3B release had the same settings and just the original five students.
+            original = [r.name for r in (*SPECIALISTS, *TWO_TEACHER_RUNS)]
+            if previous not in (design, dict(design, jobs=original)):
+                raise ValueError(f"Training design changed in {manifest}. Use a new output directory.")
         write_json(manifest, design)
     for run, path in zip(SPECIALISTS, args.teachers, strict=True):
         if training:
@@ -99,9 +104,9 @@ def run_stage(args, mode):
         args.weights_only = design["weights_only"]
         if mode == "probe" and not args.weights_only and design["gpus"] != args.gpus:
             raise ValueError("Use the training GPU count to verify the optimizer shards")
-        for run in TWO_TEACHER_RUNS:
+        for run in STUDENTS:
             check_export(export_path(args.root, run.name, args.steps))
-    two.study(args, mode, final_eval=final_eval)
+    two.study(args, mode, students=STUDENTS, final_eval=final_eval)
 
 
 def main(argv=None):
@@ -118,7 +123,8 @@ def main(argv=None):
         print(f"{BASE} | seed 42 | {directory}")
         for run in JOBS:
             print(f"{run.name}: 150 updates, 32 prompts x 8, GDPO {run.weights}")
-        print("13 gradient probes, 6 replays, 8 models x RLLA / API-Bank / BFCL v4 AST. No automatic uploads.")
+        print("Reverse KL pair: student top 16, renormalized. SMOPD mixes probabilities, MOPD routes per rollout.")
+        print("19 gradient probes, 12 replays, 10 models x RLLA / API-Bank / BFCL v4 AST. No automatic uploads.")
         return
     if cli.mode == "upload":
         publish(configure(directory, cli.mode, 0, False, False))

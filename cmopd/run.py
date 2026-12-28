@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from urllib.request import urlopen
 
-from .experiments import EXPERIMENTS, FULL_STEP_RUNS, FUSION_RUNS, RUNS
+from .experiments import EXPERIMENTS, FULL_STEP_RUNS, FUSION_RUNS, RUNS, STUDENT_REVERSE_RUNS
 from .publish import hub_client, training_env, upload_teacher
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -162,7 +162,7 @@ def overrides(run, args):
         }
         if getattr(args, "two_teacher", False):
             params["instrument"] = True
-            if run.k is None:
+            if run.k is None or run in STUDENT_REVERSE_RUNS:
                 params["replay_dir"] = str(out / "replay")
         opts.update({f"+{actor}.cmopd.{k}": v for k, v in params.items()})
     return [f"{k}={json.dumps(v)}" for k, v in opts.items()]

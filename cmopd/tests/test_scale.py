@@ -22,6 +22,8 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 from cmopd import bfcl, restore, scale, scale_compare, two
+from cmopd.distill import divergence
+from cmopd.experiments import assignment
 from cmopd.run import ROOT, export_path, overrides
 
 
@@ -71,7 +73,7 @@ def test_configs(tmp_path, compact):
             if run.schedule:
                 assert actor.cmopd.accuracy_path == str(args.teachers[0])
                 assert actor.cmopd.format_path == str(args.teachers[1])
-                assert ("replay_dir" in actor.cmopd) == (run.k is None)
+                assert ("replay_dir" in actor.cmopd) == (run.k is None or run in scale.STUDENT_REVERSE_RUNS)
 
 
 @pytest.mark.parametrize("compact", [False, True])
@@ -131,13 +133,20 @@ def test_two_gpu_scale_and_resume(tmp_path, monkeypatch, compact):
     monkeypatch.setattr(two.subprocess, "run", launch)
     common = ["--output", str(tmp_path), "--no-wandb"]
     flags = ["--weights-only"] if compact else []
+    # A seven-job manifest from the previous release can safely add the new pair.
+    with monkeypatch.context() as old:
+        old.setattr(scale, "STUDENTS", scale.TWO_TEACHER_RUNS)
+        old.setattr(scale, "JOBS", (*scale.SPECIALISTS, *scale.TWO_TEACHER_RUNS))
+        scale.main(["all", *common, *flags])
     for mode in ("all", "all", "probe", "eval"):
         scale.main([mode, *common, *flags])
-    assert jobs == [r.name for r in scale.JOBS] * 2
-    assert len(probes) == 5 + 13
-    assert len(set(evals)) == len(evals) == 2 * 8 * 3
-    assert len(list(root.glob("eval/*/*/metrics.json"))) == 24
-    assert len(json.loads((root / "paired.json").read_text())) == 7
+    assert jobs == [r.name for r in scale.JOBS[:-2]] * 2 + [r.name for r in scale.STUDENT_REVERSE_RUNS] * 2
+    assert len(probes) == 7 + 19
+    assert len(set(evals)) == len(evals) == 2 * 10 * 3
+    assert len(list(root.glob("eval/*/*/metrics.json"))) == 30
+    pairs = json.loads((root / "paired.json").read_text())
+    assert "rollout_balanced_reverse_kl_top16_minus_smopd_reverse_kl_top16" in pairs
+    assert "smopd_reverse_kl_top16_minus_smopd_reverse_kl_top16_combined_renorm" in pairs
     assert (root / "comparison.csv").is_file()
     with pytest.raises(ValueError, match="Training design changed"):
         scale.main(["train", *common, *([] if compact else ["--weights-only"])])
@@ -146,7 +155,7 @@ def test_two_gpu_scale_and_resume(tmp_path, monkeypatch, compact):
     monkeypatch.setattr(scale, "hub_client", lambda: (None, "owner"))
     monkeypatch.setattr(scale, "upload_export", lambda api, repo, *args: uploads.append(repo))
     scale.main(["upload", *common])
-    assert len(set(uploads)) == 7 and all(repo.startswith("owner/c-mopd-3b-") for repo in uploads)
+    assert len(set(uploads)) == 9 and all(repo.startswith("owner/c-mopd-3b-") for repo in uploads)
 
 
 def test_paired_change_and_bfcl_weights(monkeypatch):
@@ -181,3 +190,37 @@ def test_unmatched_prompts(tmp_path):
             restore.write_json(directory / "eval" / model / "rlla/scores.json", rows)
     with pytest.raises(ValueError, match="sampling seeds"):
         list(scale_compare.compare(tmp_path / "a", tmp_path / "b", "rlla", "joint"))
+
+
+@pytest.mark.parametrize("run", scale.STUDENT_REVERSE_RUNS, ids=lambda r: r.name)
+def test_student_reverse_support_and_gradient(run):
+    # Deliberately put the teacher peaks outside the student's top 16.
+    torch.manual_seed(74)
+    student = torch.randn(4, 40)
+    student[:, :16] += 10
+    student.requires_grad_()
+    teachers = torch.randn(2, 4, 40)
+    teachers[0, :, 16:] += 6
+    teachers[1, :, 16:] += 3
+    teachers.requires_grad_()
+    routes = assignment(run.schedule, 4, 0, 42)
+    ids = student.detach().topk(16).indices
+    assert not (ids >= 16).any()
+    p = student.gather(-1, ids).softmax(-1)
+    probabilities = teachers.detach().softmax(-1)
+    if run.schedule == "smopd":
+        assert routes == [2] * 4
+        target = probabilities.mean(0)
+        actual = divergence(student, list(teachers.unbind()), run)
+    else:
+        assert sorted(routes) == [0, 0, 1, 1]
+        target = probabilities[routes, torch.arange(4)]
+        actual = divergence(student, [teachers[routes, torch.arange(4)]], run)
+    q = target.gather(-1, ids)
+    q = q / q.sum(-1, keepdim=True)
+    expected = (p * (p.log() - q.log())).sum(-1)
+    torch.testing.assert_close(actual, expected)
+    actual.sum().backward()
+    torch.testing.assert_close(student.grad, torch.autograd.grad(expected.sum(), student)[0])
+    assert not student.grad[:, 16:].count_nonzero()
+    assert teachers.grad is None

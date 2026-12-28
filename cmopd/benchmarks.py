@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import api_bank
 from .evaluate import collect, paired, prompts, score_rows
-from .experiments import TWO_TEACHER_RUNS
+from .experiments import STUDENT_REVERSE_RUNS, TWO_TEACHER_RUNS
 from .restore import restore, write_json
 from .run import ROOT
 from .two import evaluate, publish_metrics
@@ -77,6 +77,7 @@ def summary(args, names, benches):
         for key in sorted(results[names[0]]):
             writer.writerow([key, *[results[n][key] for n in names]])
     control, full, routed, fwd, rev = [r.name for r in TWO_TEACHER_RUNS]
+    student_sim, student_routed = [r.name for r in STUDENT_REVERSE_RUNS]
     contrasts = [
         (routed, full),
         (rev, fwd),
@@ -85,6 +86,11 @@ def summary(args, names, benches):
         (fwd, control),
         (rev, control),
         (rev, "format"),
+        (student_routed, student_sim),
+        (student_sim, rev),
+        (student_routed, rev),
+        (student_sim, control),
+        (student_routed, control),
     ]
     write_json(
         args.root / "paired.json",
