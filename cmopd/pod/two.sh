@@ -70,6 +70,12 @@ export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$PWD/.cache/python}"
 export HF_HOME="${HF_HOME:-$PWD/.cache/huggingface}"
 export WANDB_PROJECT="${WANDB_PROJECT:-c-mopd}"
 export RAY_ADDRESS=local
+# FlashInfer infers /usr from the /usr/bin/nvcc symlink on some pod images.
+# Keep the compiler, headers and linker paths together for JIT sampling.
+if [[ -z "${CUDA_HOME:-}" && -z "${CUDA_PATH:-}" && -x /usr/local/cuda/bin/nvcc && -f /usr/local/cuda/include/cuda_runtime.h ]]; then
+    export CUDA_HOME=/usr/local/cuda
+    export PATH="$CUDA_HOME/bin:$PATH"
+fi
 if [[ ! -x .venv/bin/python || ! -f .venv/.two-ready || uv.lock -nt .venv/.two-ready ]]; then
     bash cmopd/pod/setup.sh "$mode"
     touch .venv/.two-ready
