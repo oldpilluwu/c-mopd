@@ -68,14 +68,14 @@ def sources(parent, size):
     return refs
 
 
-def restore_models(parent, directory, size, local_3b):
+def restore_models(parent, directory, size, local_3b, *, refs=None):
     models = directory / size / "models"
     if size == "3b" and local_3b:
         old = parent / "two-teacher-3b/study/seed_42"
         paths = restore(models, base_only=scale.BASE)
         paths["accuracy"], paths["format"] = teacher_paths(old, None, 150)
     else:
-        paths = restore(models, sources=sources(parent, size))
+        paths = restore(models, sources=refs or sources(parent, size))
     for path in paths.values():
         if size == "3b":
             scale.check_export(path)
@@ -87,7 +87,7 @@ def restore_models(parent, directory, size, local_3b):
     return [paths["accuracy"], paths["format"]]
 
 
-def run_stage(args, students):
+def run_stage(args, students, *, sequential=False):
     """Smoke and full studies have separate manifests, checkpoint trees and completion markers."""
     manifest = args.root / "design.json"
     design = dict(
@@ -120,7 +120,10 @@ def run_stage(args, students):
             if run.schedule:
                 two.probe(args, f"{run.name}_{step}", path, STUDENTS)
         models[run.name] = final
-    two.evaluate(args, models, scale.BENCHES)
+        if sequential:
+            two.evaluate(args, {run.name: final}, scale.BENCHES)
+    if not sequential:
+        two.evaluate(args, models, scale.BENCHES)
     benchmarks.summary(args, list(models), scale.BENCHES)
 
 
@@ -136,13 +139,13 @@ def publish(directory):
             upload_export(api, repo, run, seed, path, root / run.name)
 
 
-def archive(directory):
+def archive(directory, jobs=JOBS):
     """Pack results without W&B state, training checkpoints, raw gradient tensors or Hub cache."""
-    dest = directory.parent / "extension-results.tar.gz"
+    dest = directory.parent / f"{directory.name}-results.tar.gz"
     temp = dest.with_suffix(".tmp")
     with tarfile.open(temp, "w:gz") as tar:
         paths = list(directory.glob("*.csv")) + list(directory.glob("*/models/sources.json"))
-        for size, seed, runs in JOBS:
+        for size, seed, runs in jobs:
             root = directory / size / f"study/seed_{seed}"
             paths.extend(root / name for name in ("design.json", "comparison.csv", "paired.json"))
             paths.extend(root.glob("probes/*/*.json"))

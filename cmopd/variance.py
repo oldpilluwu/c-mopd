@@ -17,6 +17,26 @@
 import torch
 
 
+def prompt_variance(disagreement: torch.Tensor, responses: int) -> dict:
+    """Exact two-teacher moments for token-normalized half-differences in prompt-major order."""
+    n = len(disagreement)
+    if responses < 2 or responses % 2 or not n or n % responses:
+        raise ValueError("Expected complete equal-sized prompt groups with an even number of responses")
+    groups = disagreement.double().reshape(n // responses, responses, -1)
+    means = groups.mean(1, keepdim=True)
+    within = (groups - means).square().sum().item()
+    between = responses * (means - means.mean(0)).square().sum().item()
+    total = within + between
+    global_var = n / (n - 1) * total
+    prompt_var = responses / (responses - 1) * within
+    return dict(
+        variance=prompt_var,
+        between_share=between / total if total else None,
+        threshold=(len(groups) - 1) / (n - 1),
+        reduction=1 - prompt_var / global_var if global_var else None,
+    )
+
+
 def routing_variance(gradients: torch.Tensor, token_count: int) -> dict:
     """Input [B, M+1, ...] contains token-sum gradients for M teachers and the simultaneous target.
 

@@ -66,7 +66,7 @@ def test_hydra_study():
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
 
-    assert len(RUNS) == 13 and len(FUSION_RUNS) == 4 and len(EXPERIMENTS) == 21
+    assert len(RUNS) == 13 and len(FUSION_RUNS) == 4 and len(EXPERIMENTS) == 23
     assert [r.name for r in RUNS if r.k is None] == [
         "smopd_forward_kl_full_vocab",
         "rollout_balanced_forward_kl_full_vocab",
@@ -272,7 +272,7 @@ def test_qwen_packed_loss_and_gradient(run):
     teachers = LocalTeachers(models, run, chunk_size=2)
     tokens = [torch.tensor([1, 2, 3, 4, 5]), torch.tensor([6, 7, 8, 9, 10, 11])]
     masks = [torch.tensor([1, 0, 1]), torch.tensor([1, 1])]
-    routes = assignment(run.schedule, 2, 1, 3)
+    routes = [0, 1] if run.schedule == "prompt_balanced" else assignment(run.schedule, 2, 1, 3)
     logits = torch.randn(11, 35, requires_grad=True)
 
     def nested(rows):

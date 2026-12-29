@@ -41,6 +41,16 @@ class ColocatedLoss:
         # Tag each row before dynamic microbatch packing, not inside the microbatch.
         self.update = update
         size = data.shape[0]
+        if self.experiment.schedule == "prompt_balanced":
+            if "cmopd_prompt" not in data:
+                raise ValueError("PB-MOPD requires prompt assignments from the synchronous v1 trainer")
+            tags = data["cmopd_prompt"]
+            if tags.is_nested:
+                tags = torch.stack(tags.unbind())
+            if tags.shape != (size, 2):
+                raise ValueError("Expected one prompt number and route per rollout")
+            data["cmopd_route"] = tags[:, 1].contiguous()
+            return
         choices = assignment(self.experiment.schedule, size * world_size, update, self.seed)
         data["cmopd_route"] = torch.tensor(choices[rank * size : (rank + 1) * size], dtype=torch.long)
 

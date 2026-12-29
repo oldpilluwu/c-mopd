@@ -75,7 +75,7 @@ def verify_export(path):
 
 
 def needs_replay(run):
-    return run.k is None or run in (*STUDENT_REVERSE_RUNS, LOGIT_REVERSE)
+    return run.k is None or run.schedule == "prompt_balanced" or run in (*STUDENT_REVERSE_RUNS, LOGIT_REVERSE)
 
 
 def overrides(run, args):
@@ -164,6 +164,8 @@ def overrides(run, args):
             "chunk_size": args.chunk_size,
             "coefficient": 1.0,
         }
+        if run.schedule == "prompt_balanced":
+            params["prompt_balanced"] = True
         if getattr(args, "two_teacher", False):
             params["instrument"] = True
             if needs_replay(run):

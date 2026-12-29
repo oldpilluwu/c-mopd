@@ -3,9 +3,46 @@
 set +x
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+require_secret() {
+    local key="$1" value
+    if [[ -z "${!key:-}" ]]; then
+        [[ -t 0 ]] || { echo "Set $key as a pod secret." >&2; exit 1; }
+        read -rs -p "Enter $key (hidden): " value
+        printf '\n'
+        [[ -n "$value" ]] || { echo "Missing $key" >&2; exit 1; }
+        export "$key=$value"
+    fi
+}
+
 mode="${1:-plan}"
 case "$mode" in
     plan) exec python3 -m cmopd.two plan ;;
+    pb)
+        shift
+        case "${1:-plan}" in
+            plan|--help|-h) exec python3 -m cmopd.pb "$@" ;;
+            launch)
+                shift
+                require_secret HF_TOKEN
+                if [[ " $* " != *" --no-wandb "* ]]; then
+                    require_secret WANDB_API_KEY
+                fi
+                mkdir -p logs
+                nohup bash cmopd/pod/two.sh pb all "$@" </dev/null >>logs/pb.log 2>&1 &
+                echo "Started PB-MOPD launcher (PID $!). Follow with tail -f logs/pb.log"
+                exit 0
+                ;;
+            all|smoke)
+                mkdir -p logs
+                exec 9>logs/pb.lock
+                if command -v flock >/dev/null && ! flock -n 9; then
+                    echo "Another PB-MOPD launcher is running." >&2
+                    exit 1
+                fi
+                ;;
+            *) echo "Use pb {plan|smoke|all|launch}" >&2; exit 2 ;;
+        esac
+        ;;
     extend)
         shift
         case "${1:-plan}" in
@@ -23,7 +60,7 @@ case "$mode" in
         esac
         ;;
     restore|smoke|preflight|train|probe|eval|benchmarks|all) shift ;;
-    *) echo "Usage: bash cmopd/pod/two.sh {plan|extend|scale3b|restore|smoke|preflight|train|probe|eval|benchmarks|all} [--no-wandb] [--output PATH]" >&2; exit 2 ;;
+    *) echo "Usage: bash cmopd/pod/two.sh {plan|pb|extend|scale3b|restore|smoke|preflight|train|probe|eval|benchmarks|all} [--no-wandb] [--output PATH]" >&2; exit 2 ;;
 esac
 export PATH="$PWD/.pod-tools/bin:$PATH"
 export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-500}"
@@ -47,23 +84,13 @@ if [[ ! -x .venv-bfcl/bin/python || ! -f .venv-bfcl/.two-ready ]]; then
     )
 fi
 
-require_secret() {
-    local key="$1" value
-    if [[ -z "${!key:-}" ]]; then
-        [[ -t 0 ]] || { echo "Set $key as a pod secret." >&2; exit 1; }
-        read -rs -p "Enter $key (hidden): " value
-        printf '\n'
-        [[ -n "$value" ]] || { echo "Missing $key" >&2; exit 1; }
-        export "$key=$value"
-    fi
-}
-if [[ "$mode" == extend ]]; then
+if [[ "$mode" == extend || "$mode" == pb ]]; then
     require_secret HF_TOKEN
     if [[ "$1" == all && " $* " != *" --no-wandb "* ]]; then
         require_secret WANDB_API_KEY
     fi
     source .venv/bin/activate
-    exec python -u -m cmopd.extend "$@"
+    exec python -u -m "cmopd.$mode" "$@"
 fi
 if [[ "$mode" == scale3b ]]; then
     if [[ "$1" == upload ]]; then

@@ -2,6 +2,10 @@
 
 This study uses [verl at bb7ae42](https://github.com/verl-project/verl/tree/bb7ae42ac4a935d43973ac60b1470db97e08dc49) and the [SMOPD RLLA recipe](https://arxiv.org/html/2608.03092v2#A1). Run commands from the repository root. The new two-teacher study supports a single Linux node with four or eight visible H200s, a driver compatible with the locked CUDA stack, sufficient checkpoint space, and access to the Qwen model and ToolRL files or their local caches.
 
+## Run eight prompt-balanced students on two H200s
+
+Use the [PB-MOPD guide](PB.md) for a fresh pod. Run `bash cmopd/pod/two.sh pb launch` from this checkout to restore the four pinned teachers, smoke test and run both objectives at 1.5B and 3B with seeds 42 and 43.
+
 ## Complete the two-teacher comparison on two H200s
 
 Run `bash cmopd/pod/two.sh extend all` to restore the existing teachers and launch the [11 additional students](EXTENSION.md). This includes student-selected reverse KL with averaged teacher logits at both sizes and a second training seed at 3B.

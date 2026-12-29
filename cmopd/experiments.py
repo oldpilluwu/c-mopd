@@ -63,7 +63,11 @@ MATCHED_RUNS = tuple(
     )
     for direction in ("forward", "reverse")
 )
-EXPERIMENTS = {run.name: run for run in (*RUNS, *FUSION_RUNS, *FULL_STEP_RUNS, *MATCHED_RUNS)}
+PROMPT_RUNS = (
+    Experiment("prompt_balanced_forward_kl_full_vocab", schedule="prompt_balanced", k=None),
+    Experiment("prompt_balanced_reverse_kl_top16", schedule="prompt_balanced", reverse=True, logit_fusion=True),
+)
+EXPERIMENTS = {run.name: run for run in (*RUNS, *FUSION_RUNS, *FULL_STEP_RUNS, *MATCHED_RUNS, *PROMPT_RUNS)}
 TWO_TEACHER_RUNS = (
     RUNS[2],
     EXPERIMENTS["smopd_forward_kl_full_vocab"],
@@ -78,6 +82,29 @@ STUDENT_REVERSE_RUNS = (
 )
 LOGIT_REVERSE = EXPERIMENTS["smopd_logit_fusion_reverse_kl_top16"]
 ACCURACY, FORMAT, BOTH = 0, 1, 2
+
+
+def prompt_assignment(uids, update: int, seed: int, responses: int = 8) -> list[tuple[int, int]]:
+    """Return (prompt number, route) in trajectory order, before sharding or packing.
+
+    Use UID equality only. The UUID values themselves change across identical runs.
+    """
+    if responses < 2 or responses % 2 or update < 0 or not len(uids):
+        raise ValueError("Prompt balancing requires an even response count and a nonempty batch")
+    groups: dict[str, list[int]] = {}
+    for row, uid in enumerate(uids):
+        if not isinstance(uid, str) or not uid:
+            raise ValueError("Missing rollout prompt UID")
+        groups.setdefault(uid, []).append(row)
+    rng = Random(f"cmopd/prompt/{seed}/{update}")
+    result = [(-1, -1)] * len(uids)
+    for group, rows in enumerate(groups.values()):
+        if len(rows) != responses:
+            raise ValueError(f"Expected {responses} responses per prompt, got {len(rows)} for group {group}")
+        rng.shuffle(rows)
+        for index, row in enumerate(rows):
+            result[row] = (group, ACCURACY if index < responses // 2 else FORMAT)
+    return result
 
 
 def assignment(schedule: str, size: int, update: int, seed: int) -> list[int]:

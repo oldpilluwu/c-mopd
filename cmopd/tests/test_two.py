@@ -183,7 +183,8 @@ def test_probe_qwen(tmp_path):
         assert curve[0]["rmse"] == pytest.approx(curve[0]["predicted_rmse"], rel=0.3)
 
 
-def test_replay(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prompt", [False, True])
+def test_replay(tmp_path, monkeypatch, prompt):
     monkeypatch.setattr(replay.dist, "all_reduce", lambda *a, **kw: None)
     p = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
     optim = torch.optim.AdamW([p], lr=0.01)
@@ -205,8 +206,14 @@ def test_replay(tmp_path, monkeypatch):
         batch_size=[2],
     )
 
+    if prompt:
+        data["cmopd_prompt"] = torch.tensor([[0, 0], [0, 1]])
+        data["cmopd_route"] = torch.tensor([0, 1])
+    seen = []
+
     def backward(batch, loss_function, forward_only):
         torch.rand(1)
+        seen.append(batch["cmopd_route"].tolist())
         route = batch["cmopd_route"][0]
         p.grad = torch.tensor([[4.0, 0.0], [0.0, 2.0], [2.0, 1.0]])[route]
 
@@ -225,7 +232,13 @@ def test_replay(tmp_path, monkeypatch):
     assert result["raw"]["absolute_gap"] == 0 and result["clipped"]["absolute_gap"] > 0
     assert result["adamw_delta"]["absolute_gap"] > 0
     assert p.grad is None and torch.equal(before, p) and torch.equal(rng, torch.get_rng_state())
-    assert data["cmopd_route"].tolist() == [2, 2]
+    assert data["cmopd_route"].tolist() == ([0, 1] if prompt else [2, 2])
+    assert seen[0] == [2, 2]
+    assert seen[3:] == ([[0, 1], [1, 0]] if prompt else [])
+    if prompt:
+        assert result["prompt_balanced"]["raw"]["absolute_gap"] == 0
+        assert result["prompt_balanced"]["single"]["raw"]["absolute_gap"] > 0
+        assert result["prompt_balanced"]["adamw_delta"] == result["adamw_delta"]
     for k, v in state.items():
         assert torch.equal(optim.state[p][k], v)
 

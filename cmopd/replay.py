@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Replay one complementary pair on the same pre-update FSDP batch."""
+"""Compare complementary teacher assignments on the same pre-update FSDP batch."""
 
 from pathlib import Path
 
@@ -56,25 +56,29 @@ def report(values):
 
 
 @torch.no_grad()
-def compare_shards(optimizer, params, grads, clip, group):
+def compare_shards(optimizer, params, grads, clip, group, *, individual=False):
     norms = torch.stack([torch.stack([g.norm() for g in row]).norm().double().square() for row in grads])
     dist.all_reduce(norms, group=group)
     norms.sqrt_()
     scales = (clip / (norms + 1e-6)).clamp_max(1).tolist()
-    totals = norms.new_zeros((3, 4))
+    totals = norms.new_zeros((3 if individual else 1, 3, 4))
     for (p, config), pieces in zip(params, zip(*grads, strict=True), strict=True):
         clipped = [g * factor for g, factor in zip(pieces, scales, strict=True)]
         deltas = [adamw_delta(p, g, optimizer.state.get(p, {}), config) for g in clipped]
         for i, (ref, a, b) in enumerate((pieces, clipped, deltas)):
-            totals[i] += comparison(ref, (a + b) * 0.5)
+            totals[0, i] += comparison(ref, (a + b) * 0.5)
+            if individual:
+                totals[1, i] += comparison(ref, a)
+                totals[2, i] += comparison(ref, b)
     dist.all_reduce(totals, group=group)
-    return dict(
-        gradient_norms=norms.tolist(),
-        clip_scales=scales,
-        raw=report(totals[0]),
-        clipped=report(totals[1]),
-        adamw_delta=report(totals[2]),
-    )
+
+    def summary(row):
+        return dict(raw=report(row[0]), clipped=report(row[1]), adamw_delta=report(row[2]))
+
+    result = dict(gradient_norms=norms.tolist(), clip_scales=scales, **summary(totals[0]))
+    if individual:
+        result.update(single=summary(totals[1]), complement=summary(totals[2]))
+    return result
 
 
 def replay(engine, loss, data):
@@ -96,22 +100,35 @@ def replay(engine, loss, data):
     inputs["balanced"] = route.cpu()
     torch.save(inputs, path / f"rank_{rank}.pt")
     params = [(p, config) for config in optimizer.param_groups for p in config["params"] if p.requires_grad]
-    grads = []
+
+    def backward(routes):
+        batch = data.clone(recurse=False)
+        batch["cmopd_route"] = routes
+        engine.optimizer_zero_grad()
+        with torch.random.fork_rng(
+            devices=[torch.cuda.current_device()] if route.is_cuda or torch.cuda.is_available() else []
+        ):
+            engine.forward_backward_batch(batch, loss_function=loss, forward_only=False)
+        return [p.grad.detach().float().clone() if p.grad is not None else torch.zeros_like(p) for p, _ in params]
+
     try:
-        for routes in (torch.full_like(route, 2), route, 1 - route):
-            batch = data.clone(recurse=False)
-            batch["cmopd_route"] = routes
-            engine.optimizer_zero_grad()
-            with torch.random.fork_rng(
-                devices=[torch.cuda.current_device()] if route.is_cuda or torch.cuda.is_available() else []
-            ):
-                engine.forward_backward_batch(batch, loss_function=loss, forward_only=False)
-            grads.append(
-                [p.grad.detach().float().clone() if p.grad is not None else torch.zeros_like(p) for p, _ in params]
+        reference = backward(torch.full_like(route, 2))
+        prompt = "cmopd_prompt" in data
+
+        def compare(routes):
+            # Keep only one pair at a time. The reference and AdamW state are identical for both.
+            return compare_shards(
+                optimizer,
+                params,
+                [reference, backward(routes), backward(1 - routes)],
+                engine.optimizer_config.clip_grad,
+                engine.get_data_parallel_group(),
+                individual=prompt,
             )
-        metrics = compare_shards(
-            optimizer, params, grads, engine.optimizer_config.clip_grad, engine.get_data_parallel_group()
-        )
+
+        metrics = compare(route)
+        if prompt:
+            metrics["prompt_balanced"] = compare(data["cmopd_route"])
         if rank == 0:
             source = "initial"
             if loss.update:

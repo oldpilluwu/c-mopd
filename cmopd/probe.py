@@ -27,7 +27,7 @@ from .diagnose import sample
 from .distill import LocalTeachers, divergence, matched_kl
 from .experiments import EXPERIMENTS, MATCHED_RUNS
 from .restore import write_json
-from .variance import routing_variance
+from .variance import prompt_variance, routing_variance
 
 OBJECTIVES = (
     "smopd_forward_kl_full_vocab",
@@ -37,7 +37,7 @@ OBJECTIVES = (
 )
 
 
-def curves(gradients, lengths, seed=42, repeats=32):
+def curves(gradients, lengths, seed=42, repeats=32, responses=None):
     """Resample routing, holding every prefix and the global token denominator fixed."""
     total = sum(lengths)
     moments = routing_variance(gradients, total)
@@ -53,9 +53,16 @@ def curves(gradients, lengths, seed=42, repeats=32):
         repeats=repeats,
     )
     rng = torch.Generator().manual_seed(seed)
-    for name in ("balanced", "iid"):
+    modes = ("balanced", "iid", "prompt_balanced") if responses else ("balanced", "iid")
+    for name in modes:
+        extra = {}
         uniforms = torch.rand(repeats, 512, len(a), generator=rng, dtype=torch.float64)
-        if name == "balanced":
+        if name == "prompt_balanced":
+            extra = prompt_variance((a - b) / 2, responses)
+            variance = extra.pop("variance")
+            grouped = uniforms.reshape(repeats, 512, -1, responses)
+            routes = (grouped.argsort(-1) < responses // 2).reshape_as(uniforms)
+        elif name == "balanced":
             routes = uniforms.argsort(-1) < len(a) // 2
             variance = moments["rollout_balanced"]["variance_trace"]
         else:
@@ -84,6 +91,7 @@ def curves(gradients, lengths, seed=42, repeats=32):
             format_rows_first_draw=routes[:, 0].sum(1).tolist(),
             format_token_shares_first_draw=shares.tolist(),
             curve=rows,
+            **extra,
         )
     return report
 
@@ -192,7 +200,7 @@ def summarize(out, world, prompt_count):
         controls=[r["checks"] for r in rows if r["checks"]],
     )
     for name in OBJECTIVES:
-        result[name] = curves(torch.stack([r["gradients"][name] for r in rows]), lengths)
+        result[name] = curves(torch.stack([r["gradients"][name] for r in rows]), lengths, responses=8)
     for name in rows[0]["matched"]:
         values = torch.stack([r["matched"][name] for r in rows]).double().sum(0) / sum(lengths)
         result[name] = dict(zip(("kl", "teacher_mass", "student_mass"), values.tolist(), strict=True))

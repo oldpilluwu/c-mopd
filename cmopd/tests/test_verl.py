@@ -23,7 +23,7 @@ from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
-from cmopd.experiments import LOGIT_REVERSE, MATCHED_RUNS, STUDENT_REVERSE_RUNS
+from cmopd.experiments import LOGIT_REVERSE, MATCHED_RUNS, PROMPT_RUNS, STUDENT_REVERSE_RUNS
 from cmopd.run import ROOT, RUNS, export_path, overrides, parse_args
 from cmopd.worker import ColocatedLoss
 from verl import DataProto
@@ -54,7 +54,7 @@ def test_specialist_and_anchor_advantages():
             assert out.batch["advantages"][2, 0] > 0
 
 
-@pytest.mark.parametrize("experiment", [RUNS[3], *MATCHED_RUNS, *STUDENT_REVERSE_RUNS, LOGIT_REVERSE])
+@pytest.mark.parametrize("experiment", [RUNS[3], *MATCHED_RUNS, *STUDENT_REVERSE_RUNS, LOGIT_REVERSE, *PROMPT_RUNS])
 def test_worker_backward(tmp_path, experiment):
     torch.set_num_threads(1)
     args = parse_args(["--output", str(tmp_path)])
@@ -89,13 +89,16 @@ def test_worker_backward(tmp_path, experiment):
         batch_size=[2],
     )
     tu.assign_non_tensor(data, dp_size=1, batch_num_tokens=3, global_batch_size=2)
+    if experiment in PROMPT_RUNS:
+        assert actor.cmopd["prompt_balanced"]
+        data["cmopd_prompt"] = torch.tensor([[0, 0], [0, 1]])
     worker.assign_teachers(data, update=0, rank=0, world_size=1)
     logits = torch.randn(7, 32, requires_grad=True)
     ids = data["input_ids"]
     scores = logits.log_softmax(-1).gather(1, ids.values().roll(-1)[:, None]).squeeze(-1)
     output = {"cmopd_logits": logits, "log_probs": torch.nested.nested_tensor_from_jagged(scores, ids.offsets())}
     loss, metrics = worker(output, data)
-    routed = experiment.schedule == "rollout_balanced"
+    routed = experiment.schedule in ("rollout_balanced", "prompt_balanced")
     assert metrics["actor/accuracy_teacher_rows"].aggregate() == (1 if routed else 2)
     assert metrics["actor/format_teacher_rows"].aggregate() == (1 if routed else 2)
     assert metrics["actor/cmopd_kl"].aggregate() > 0

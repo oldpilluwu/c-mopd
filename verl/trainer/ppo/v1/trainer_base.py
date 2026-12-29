@@ -1834,6 +1834,18 @@ class PPOTrainer(ABC):
         output = {}
         for field in fields:
             output[field] = response_to_nested(data.batch[field], response_mask)
+        actor = self.config.actor_rollout_ref.actor
+        if actor.get("cmopd") and actor.cmopd.get("prompt_balanced", False):
+            from cmopd.experiments import prompt_assignment
+
+            # Keep each assignment on its trajectory through KV dispatch, shuffling and dynamic packing.
+            repeats = self.config.actor_rollout_ref.rollout.n
+            if len(batch) != actor.ppo_mini_batch_size * repeats or actor.ppo_epochs != 1:
+                raise ValueError("PB-MOPD requires one complete prompt batch per optimizer update")
+            routes = prompt_assignment(
+                data.non_tensor_batch["uid"], self.global_steps - 1, actor.cmopd["seed"], repeats
+            )
+            output["cmopd_prompt"] = torch.tensor(routes, dtype=torch.long)
         if rollout_correction:
             # Engines read the token-mean denominator from loss_mask: keep it in sync with the
             # RS-filtered response_mask (same sequence offsets).
