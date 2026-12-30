@@ -171,7 +171,12 @@ def main(argv=None):
     parser.add_argument("mode", choices=("plan", "smoke", "all"), nargs="?", default="plan")
     parser.add_argument("--output", type=Path, default=ROOT / "checkpoints")
     parser.add_argument("--no-wandb", action="store_true")
+    parser.add_argument(
+        "--public-backup", action="store_true", help="Publish PB student checkpoints and results on the Hub"
+    )
     cli = parser.parse_args(argv)
+    if cli.public_backup and cli.mode != "all":
+        parser.error("--public-backup requires all")
     directory = cli.output.resolve() / "pb"
     if cli.mode == "plan":
         print(f"Two GPUs | two smoke checks | fixed seed-42 teachers | {directory}")
@@ -180,13 +185,20 @@ def main(argv=None):
                 print(f"{size} seed {seed}: {run.name}")
         print("8 students x 150 updates | 32 prompts x (4 + 4) | 28 probes | 24 replays | 24 evaluations")
         return
+    if cli.public_backup:
+        directory = directory.with_name("pb-spot")
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / ".study.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit(f"PB-MOPD is already running in {directory}") from None
-        study(directory, cli.mode == "smoke", cli.mode == "all" and not cli.no_wandb)
+        if cli.public_backup:
+            from . import spot
+
+            spot.study(directory, not cli.no_wandb)
+        else:
+            study(directory, cli.mode == "smoke", cli.mode == "all" and not cli.no_wandb)
 
 
 if __name__ == "__main__":

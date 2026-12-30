@@ -217,7 +217,7 @@ def parse_args(argv=None):
     return args
 
 
-def train(run, args, options, final, out):
+def train(run, args, options, final, out, *, launcher=None):
     marker = out / "completed"
     manifest = out / "overrides.json"
     if manifest.exists() and json.loads(manifest.read_text()) != options:
@@ -242,7 +242,10 @@ def train(run, args, options, final, out):
         command.append(
             f"+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_NVLS_ENABLE={json.dumps(env['NCCL_NVLS_ENABLE'])}"
         )
-    subprocess.run(command, cwd=ROOT, env=env, check=True)
+    if launcher is None:
+        subprocess.run(command, cwd=ROOT, env=env, check=True)
+    else:
+        launcher(command, cwd=ROOT, env=env)
     verify_export(final)
     marker.touch()
 

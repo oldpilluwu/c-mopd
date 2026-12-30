@@ -21,8 +21,17 @@ case "$mode" in
         shift
         case "${1:-plan}" in
             plan|--help|-h) exec python3 -m cmopd.pb "$@" ;;
-            launch)
+            launch|spot)
+                mode_name="$1"
                 shift
+                if [[ "$mode_name" == spot ]]; then
+                    set -- --public-backup "$@"
+                fi
+                if [[ " $* " == *" --public-backup "* ]]; then
+                    echo "Public HF backup enabled. Save a separate strong password for all future pods."
+                    require_secret PB_BACKUP_PASSWORD
+                    [[ ${#PB_BACKUP_PASSWORD} -ge 16 ]] || { echo "Use at least 16 characters" >&2; exit 1; }
+                fi
                 require_secret HF_TOKEN
                 if [[ " $* " != *" --no-wandb "* ]]; then
                     require_secret WANDB_API_KEY
@@ -40,7 +49,7 @@ case "$mode" in
                     exit 1
                 fi
                 ;;
-            *) echo "Use pb {plan|smoke|all|launch}" >&2; exit 2 ;;
+            *) echo "Use pb {plan|smoke|all|launch|spot}" >&2; exit 2 ;;
         esac
         ;;
     extend)
@@ -77,12 +86,12 @@ if [[ -z "${CUDA_HOME:-}" && -z "${CUDA_PATH:-}" && -x /usr/local/cuda/bin/nvcc 
     export PATH="$CUDA_HOME/bin:$PATH"
 fi
 if [[ ! -x .venv/bin/python || ! -f .venv/.two-ready || uv.lock -nt .venv/.two-ready ]]; then
-    bash cmopd/pod/setup.sh "$mode"
+    (unset PB_BACKUP_PASSWORD; bash cmopd/pod/setup.sh "$mode")
     touch .venv/.two-ready
 fi
 if [[ ! -x .venv-bfcl/bin/python || ! -f .venv-bfcl/.two-ready ]]; then
     (
-        unset WANDB_API_KEY HF_TOKEN HUGGING_FACE_HUB_TOKEN
+        unset WANDB_API_KEY HF_TOKEN HUGGING_FACE_HUB_TOKEN PB_BACKUP_PASSWORD
         uv venv --python 3.12 --allow-existing .venv-bfcl
         uv pip install --python .venv-bfcl/bin/python 'bfcl-eval==2026.3.23' 'soundfile==0.14.0'
         .venv-bfcl/bin/python -m cmopd.bfcl prompts >/dev/null
@@ -94,6 +103,11 @@ if [[ "$mode" == extend || "$mode" == pb ]]; then
     require_secret HF_TOKEN
     if [[ "$1" == all && " $* " != *" --no-wandb "* ]]; then
         require_secret WANDB_API_KEY
+    fi
+    if [[ "$mode" == pb && " $* " == *" --public-backup "* ]]; then
+        require_secret PB_BACKUP_PASSWORD
+    else
+        unset PB_BACKUP_PASSWORD
     fi
     source .venv/bin/activate
     exec python -u -m "cmopd.$mode" "$@"
