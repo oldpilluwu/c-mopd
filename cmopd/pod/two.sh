@@ -16,6 +16,7 @@ require_secret() {
 
 mode="${1:-plan}"
 case "$mode" in
+    phase1) shift; exec bash cmopd/pod/phase1.sh "$@" ;;
     plan) exec python3 -m cmopd.two plan ;;
     pb)
         shift
@@ -69,7 +70,7 @@ case "$mode" in
         esac
         ;;
     restore|smoke|preflight|train|probe|eval|benchmarks|all) shift ;;
-    *) echo "Usage: bash cmopd/pod/two.sh {plan|pb|extend|scale3b|restore|smoke|preflight|train|probe|eval|benchmarks|all} [--no-wandb] [--output PATH]" >&2; exit 2 ;;
+    *) echo "Usage: bash cmopd/pod/two.sh {plan|phase1|pb|extend|scale3b|restore|smoke|preflight|train|probe|eval|benchmarks|all} [--no-wandb] [--output PATH]" >&2; exit 2 ;;
 esac
 export PATH="$PWD/.pod-tools/bin:$PATH"
 export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-500}"
