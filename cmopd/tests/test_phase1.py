@@ -17,6 +17,7 @@ import csv
 import itertools
 import json
 import tarfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -97,11 +98,36 @@ def test_panels_and_design():
         main, *parts = [idx for _, n, _, idx in panels if n == r]
         assert len(main) == r * 32 and all(len(x) == 64 for x in parts)
         np.testing.assert_array_equal(np.concatenate(parts), main)
-    assert len(set(phase1.STUDENTS.values())) == 5
+    assert len(set(phase1.STUDENTS.values())) == 15
+    assert set(phase1.SWEEP) == {"base"} | {
+        f"{m}-{d}-42" for m in ("smopd", "mopd", "pb") for d in ("forward", "reverse")
+    }
+    jobs = [job for role in phase1.STUDENTS for job in phase1.tasks(Path("study"), role, "test")]
+    assert len(jobs) == len({p for p, _ in jobs}) == 240
+    assert sum(t["sweep"] for _, t in jobs) == 7 * 16
+    for seed in (42, 43):
+        assert "logit-fusion-reverse-kl-top16" in phase1.STUDENTS[f"smopd-reverse-{seed}"][0]
+
+
+def test_core_matches_sweep_with_ties():
+    torch.manual_seed(12)
+    pred = torch.zeros(3, 81, requires_grad=True)
+    a, b = torch.randn_like(pred), torch.randn_like(pred)
+
+    def gradients(sweep):
+        return {
+            name: ([torch.autograd.grad(t, pred, retain_graph=True)[0] for t in terms], mass)
+            for name, terms, mass in loss.losses(pred, a, b, sweep=sweep)
+        }
+
+    core, sweep = gradients(False), gradients(True)
+    assert list(core) == loss.objectives(False) and len(core) == 4
+    for name in core:
+        torch.testing.assert_close(core[name], sweep[name], rtol=0, atol=0)
 
 
 def test_student_filter():
-    prefix = phase1.STUDENTS["pb-forward-42"]
+    prefix = phase1.STUDENTS["pb-forward-42"][2]
 
     def item(name):
         return SimpleNamespace(rfilename=name, size=1, lfs=SimpleNamespace(sha256="a" * 64))
@@ -122,10 +148,51 @@ def test_student_filter():
         ]
         + [item("model.safetensors")],
     )
-    assert len(phase1.student_files(info, prefix)) == 4
+    assert len(phase1.student_files(info, prefix, phase1.REVISION)) == 4
     info.sha = "main"
     with pytest.raises(ValueError):
-        phase1.student_files(info, prefix)
+        phase1.student_files(info, prefix, phase1.REVISION)
+
+
+def test_pinned_root_and_nested_exports(tmp_path, monkeypatch):
+    names = ["base", "gdpo-42", "smopd-reverse-43", "pb-forward-42", "pb-reverse-43"]
+    calls = []
+    sha = "a" * 40
+    files = ["config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors"]
+
+    def model_info(repo, revision, files_metadata):
+        assert files_metadata
+        calls.append((repo, revision))
+        folders = [phase1.STUDENTS[n][2] + "/" for n in names[-2:]] if repo == phase1.HUB else [""]
+        return SimpleNamespace(
+            sha=sha if revision == "main" else revision,
+            siblings=[
+                SimpleNamespace(rfilename=folder + name, size=20, lfs=SimpleNamespace(sha256="b" * 64))
+                for folder in folders
+                for name in [*files, "other/model.safetensors", "optimizer.pt"]
+            ],
+        )
+
+    api = SimpleNamespace(model_info=model_info)
+    specs = phase1.resolve_students(api, names, {})
+    assert len(calls) == 3 and calls[0][1] == "main"
+    assert specs["gdpo-42"]["revision"] == sha
+    assert all(set(spec["files"]) == set(files) for spec in specs.values())
+    assert phase1.resolve_students(api, names, specs) == specs
+    assert calls[3][1] == sha
+    info = model_info("test", sha, True)
+    info.siblings[3].rfilename = "model-00001-of-00002.safetensors"
+    with pytest.raises(ValueError, match="Missing student weights"):
+        phase1.student_files(info, "", sha)
+
+    def download(repo, *, revision, allow_patterns, token, **kw):
+        assert repo == specs["gdpo-42"]["repo"] and revision == sha
+        assert token == "test-token" and set(allow_patterns) == set(files)
+        raise RuntimeError("download reached")
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    with pytest.raises(RuntimeError, match="download reached"):
+        phase1.download_student(tmp_path, tmp_path, specs["gdpo-42"], "test-token")
 
 
 @pytest.mark.parametrize("world", [1, 2])
@@ -149,7 +216,8 @@ def test_scheduling_resume(tmp_path, monkeypatch, world):
         stats.read_report(jobs[0][0], dict(jobs[0][1], batch=7))
 
 
-def test_real_qwen_group_and_reporting(tmp_path):
+@pytest.mark.parametrize(("name", "n"), [("base", 14), ("gdpo-43", 4)])
+def test_real_qwen_group_and_reporting(tmp_path, name, n):
     from transformers import Qwen2Config, Qwen2ForCausalLM
     from transformers.tokenization_utils_base import BatchEncoding
 
@@ -174,11 +242,11 @@ def test_real_qwen_group_and_reporting(tmp_path):
     )
     params, blocks = loss.parameters(student)
     assert len(params) == 13
-    jobs = phase1.tasks(tmp_path, "base", "test", True)[:1]
+    jobs = phase1.tasks(tmp_path, name, "test", True)[:1]
     path, identity = jobs[0]
     phase1.process_batch(student, [a, b], tokenizer, "cpu", params, blocks, [[], []], path, identity, 2)
     rows = stats.read_report(path, identity)
-    assert len(rows) == 3 * 14 * 5 * 6
+    assert len(rows) == 3 * n * 5 * 6
     assert max(x["matched_bias_sq"] for x in rows) < 1e-9
     assert any(x["truncation_sq"] > 0 for x in rows)
     assert all(x["truncation_sq"] < 1e-16 for x in rows if x["objective"].endswith("_full"))
@@ -189,13 +257,11 @@ def test_real_qwen_group_and_reporting(tmp_path):
     (tmp_path / "design.json").write_text("{}")
     phase1.archive(tmp_path, jobs)
     with tarfile.open(tmp_path.parent / "phase1-results.tar.gz") as result:
-        assert len(result.getnames()) == 5
+        assert len(result.getnames()) == 7
         assert all("partial" not in item for item in result.getnames())
 
 
-def test_study_size_and_recovery(tmp_path, monkeypatch):
-    import wandb
-
+def test_study_size_and_recovery(tmp_path):
     rng = np.random.default_rng(18)
     g = rng.normal(size=(256, 14, 3, 8))
     masses = np.ones((256, 14, 2))
@@ -215,11 +281,23 @@ def test_study_size_and_recovery(tmp_path, monkeypatch):
     run = SimpleNamespace(
         files=lambda: [SimpleNamespace(name=path.name, download=download), SimpleNamespace(name="../anything")]
     )
-    monkeypatch.setattr(wandb, "Api", lambda: SimpleNamespace(run=lambda tag: run))
     with pytest.raises(ValueError):
-        phase1.recover("run", tmp_path, {path.name: dict(task, design="wrong")})
+        phase1.recover(run, tmp_path, {path.name: dict(task, design="wrong")})
     assert not path.exists()
-    phase1.recover("run", tmp_path, {path.name: task})
+    phase1.recover(run, tmp_path, {path.name: task})
     assert stats.read_report(path, task) == stats_rows
-    stats.consolidate(tmp_path, [(path, task)])
-    assert json.loads((tmp_path / "completed.json").read_text())["summary_rows"] == 1512
+    other, core = phase1.tasks(tmp_path, "gdpo-42", "test")[0]
+    stats.save_report(other, core, [row for row in stats_rows if row["objective"] in loss.objectives(False)])
+    stats.consolidate(tmp_path, [(path, task), (other, core)])
+    assert json.loads((tmp_path / "completed.json").read_text()) == {
+        "reports": 2,
+        "summary_rows": 1512 + 432,
+        "experiment_rows": {"a": 864, "b": 1512},
+    }
+    with (tmp_path / "experiment_a.csv").open() as a, (tmp_path / "experiment_b.csv").open() as b:
+        rows_a, rows_b = list(csv.DictReader(a)), list(csv.DictReader(b))
+    assert {x["student"] for x in rows_b} == {"base"}
+    assert {x["objective"] for x in rows_a} == set(loss.objectives(False))
+    assert [x for x in rows_a if x["student"] == "base"] == [
+        x for x in rows_b if x["objective"] in loss.objectives(False)
+    ]

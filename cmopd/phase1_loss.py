@@ -22,11 +22,13 @@ import torch
 KS = (8, 16, 32, 64)
 
 
-def objectives(ks=KS):
+def objectives(sweep=True):
+    if not sweep:
+        return ["forward_full", "reverse_full", "forward_student_16", "reverse_student_16"]
     return [
         "forward_full",
         "reverse_full",
-        *(f"{mode}_{k}" for k in ks for mode in ("forward_student", "reverse_student", "forward_teacher")),
+        *(f"{mode}_{k}" for k in KS for mode in ("forward_student", "reverse_student", "forward_teacher")),
     ]
 
 
@@ -46,10 +48,10 @@ def parameters(student):
     return params, {k: sum(p.numel() for p in group) for k, group in groups.items()}
 
 
-def losses(student, a, b, ks=KS):
+def losses(student, a, b, *, sweep=True):
     """Yield sums for A, B, and an independently formed simultaneous target, plus support mass sums."""
     # Predictions align with the prefix immediately before each valid response token.
-    if a.shape != student.shape or b.shape != a.shape or max(ks) > student.size(-1):
+    if a.shape != student.shape or b.shape != a.shape or max(KS) > student.size(-1):
         raise ValueError("Incompatible logits or support")
     a, b = a.detach(), b.detach()
     lp = student.log_softmax(-1)
@@ -66,14 +68,19 @@ def losses(student, a, b, ks=KS):
 
     yield from common("full", lp, la, lb, student.new_full((2,), student.size(0)))
     # Select the support exactly once per distribution and reuse nested prefixes.
-    ids, ia, ib = [z.detach().topk(max(ks), dim=-1).indices for z in (student, a, b)]
-    for k in ks:
+    # Use identical top-64 selection even for A alone, including ties at rank 16.
+    ids = student.detach().topk(max(KS), dim=-1).indices
+    if sweep:
+        ia, ib = [z.topk(max(KS), dim=-1).indices for z in (a, b)]
+    for k in KS if sweep else (16,):
         s = ids[:, :k]
         x, y = [z.gather(-1, s) for z in (la, lb)]
         mass = torch.stack([lp.detach().gather(-1, s).exp().sum(), (x.exp().sum() + y.exp().sum()) * 0.5])
         yield from common(
             f"student_{k}", student.gather(-1, s).log_softmax(-1), x.log_softmax(-1), y.log_softmax(-1), mass
         )
+        if not sweep:
+            continue
         # Independent teacher supports. Keep the full student denominator. Coalesce
         # duplicate IDs across teachers before evaluating the simultaneous KL.
         i, j = ia[:, :k], ib[:, :k]
@@ -91,7 +98,7 @@ def losses(student, a, b, ks=KS):
         yield f"forward_teacher_{k}", (forward(q, lp.gather(-1, i)), forward(r, lp.gather(-1, j)), both), mass
 
 
-def measure(student, teachers, params, ids, length, ks=KS):
+def measure(student, teachers, params, ids, length, *, sweep=True):
     """One forward per model per response. Release each objective graph before moving on."""
 
     def logits(model):
@@ -101,7 +108,7 @@ def measure(student, teachers, params, ids, length, ks=KS):
         a, b = map(logits, teachers)
     pred = logits(student)
     rows, masses = [], []
-    for _, terms, mass in losses(pred, a, b, ks):
+    for _, terms, mass in losses(pred, a, b, sweep=sweep):
         rows.append(
             torch.stack(
                 [

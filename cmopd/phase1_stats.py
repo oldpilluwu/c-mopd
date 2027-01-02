@@ -125,9 +125,9 @@ def diagnostics(g, full, design):
         )
 
 
-def analyze(gradients, masses, lengths, blocks, seed):
-    """Evaluate the 14 objectives on one common set of responses."""
-    names = objectives()
+def analyze(gradients, masses, lengths, blocks, seed, *, sweep=True):
+    """Evaluate the selected objectives on one common set of responses."""
+    names = objectives(sweep)
     n = len(lengths)
     if gradients.shape != (n, len(names), 3, sum(blocks.values())) or masses.shape != (n, len(names), 2):
         raise ValueError("Incomplete probe gradients")
@@ -175,7 +175,7 @@ def save_report(path, identity, rows, metadata=None):
 def read_report(path, identity):
     with gzip.open(path, "rt") as f:
         report = json.load(f)
-    expected = (15 if identity["smoke"] else 22) * len(objectives()) * 6
+    expected = (15 if identity["smoke"] else 22) * len(objectives(identity["sweep"])) * 6
     if report["identity"] != identity or len(report["rows"]) != expected:
         raise ValueError(f"Mismatched report {path}")
     return report["rows"]
@@ -237,4 +237,21 @@ def consolidate(root, tasks):
                     gap_se=np.std(gaps, ddof=1) / np.sqrt(len(gaps)) if len(gaps) > 1 else None,
                 )
             )
-    write_json(root / "completed.json", dict(reports=len(tasks), summary_rows=len(groups)))
+    # A and B share the four core measurements on each sweep checkpoint.
+    sweep = {t["student"] for _, t in tasks if t["sweep"]}
+    core = set(objectives(False))
+    counts = {"a": 0, "b": 0}
+    for experiment in counts:
+        with (
+            (root / "summary.csv").open(newline="") as source,
+            (root / f"experiment_{experiment}.csv").open("w", newline="") as target,
+        ):
+            reader = csv.DictReader(source)
+            writer = csv.DictWriter(target, fieldnames=reader.fieldnames)
+            writer.writeheader()
+            for row in reader:
+                include = row["objective"] in core if experiment == "a" else row["student"] in sweep
+                if include:
+                    writer.writerow(row)
+                    counts[experiment] += 1
+    write_json(root / "completed.json", dict(reports=len(tasks), summary_rows=len(groups), experiment_rows=counts))

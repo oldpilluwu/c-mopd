@@ -22,6 +22,7 @@ import random
 import tarfile
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .experiments import PROMPT_RUNS
@@ -32,45 +33,101 @@ from .run import HASHES, prepare
 
 HUB = "oldpilluwu/c-mopd-pb-recovery-v1"
 REVISION = "6faaf5c4095c3eee294b36f97c8f58d1cc3e2e4c"
-STUDENTS = {
-    "base": None,
-    **{
-        f"pb-{'reverse' if run.reverse else 'forward'}-{seed}": (
-            f"3b/study/seed_{seed}/{run.name}/global_step_150/actor/huggingface"
-        )
-        for seed in (42, 43)
-        for run in PROMPT_RUNS
-    },
+# Standalone exports with known upload receipts. Resolve the other private seed-42
+# revisions once, before the first rollout, and keep them in the study design.
+RECEIPTS = {
+    "smopd-reverse-42": "a313ab8523096267004ad17ea9017ee3f0b77da8",
+    "gdpo-43": "81ed045a69a60e2e58ace514efe0968764f1a8bc",
+    "smopd-forward-43": "12396912a09b21ae0514144d971ce455829517a9",
+    "mopd-forward-43": "c5b82dae7c60f946fb7ae8fd25dfa961b33a9474",
+    "mopd-reverse-43": "80ef3abb095f1b5073475383606cfae3a90c3fe7",
+    "smopd-reverse-43": "c9fc5fa1995488ff5d30d8d09e9931362f07c669",
 }
+EXPORTS = {
+    "gdpo": "baseline-balanced-gdpo",
+    "smopd-forward": "smopd-forward-kl-full-vocab",
+    "mopd-forward": "rollout-balanced-forward-kl-full-vocab",
+    "smopd-reverse": "smopd-logit-fusion-reverse-kl-top16",
+    "mopd-reverse": "rollout-balanced-reverse-kl-top16",
+}
+
+
+def catalog():
+    students = {"base": None}
+    for seed in (42, 43):
+        for method, export in EXPORTS.items():
+            name = f"{method}-{seed}"
+            repo = f"oldpilluwu/c-mopd-3b-student-{export}-seed-{seed}"
+            students[name] = (repo, RECEIPTS.get(name), "")
+        for run in PROMPT_RUNS:
+            name = f"pb-{'reverse' if run.reverse else 'forward'}-{seed}"
+            prefix = f"3b/study/seed_{seed}/{run.name}/global_step_150/actor/huggingface"
+            students[name] = (HUB, REVISION, prefix)
+    return students
+
+
+STUDENTS = catalog()
+SWEEP = ("base", *(f"{m}-{d}-42" for d in ("forward", "reverse") for m in ("smopd", "mopd", "pb")))
+TABLES = ("measurements.csv.gz", "summary.csv", "experiment_a.csv", "experiment_b.csv", "completed.json")
 SEED = 20270102
 
 
-def student_files(info, prefix):
+def student_files(info, prefix, revision):
     files = {}
+    folder = f"{prefix}/" if prefix else ""
     for f in info.siblings:
-        if not f.rfilename.startswith(prefix + "/"):
+        if not f.rfilename.startswith(folder):
             continue
-        name = f.rfilename.removeprefix(prefix + "/")
+        name = f.rfilename.removeprefix(folder)
         if name in MODEL_FILES or (Path(name).name == name and name.endswith(".safetensors")):
+            if not f.size:
+                raise ValueError(f"Missing size for {folder}{name}")
             files[name] = dict(bytes=f.size, sha256=f.lfs.sha256 if f.lfs else None)
-    if info.sha != REVISION or not {"config.json", "tokenizer.json", "tokenizer_config.json"} <= files.keys():
+    if (
+        not revision
+        or info.sha != revision
+        or not {"config.json", "tokenizer.json", "tokenizer_config.json"} <= files.keys()
+    ):
         raise ValueError(f"Missing pinned student export {prefix}")
-    if not any(k.endswith(".safetensors") and v["sha256"] for k, v in files.items()):
+    weights = {name for name in files if name.endswith(".safetensors")}
+    shards = {"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"}
+    if weights != {"model.safetensors"} and (weights != shards or "model.safetensors.index.json" not in files):
         raise ValueError(f"Missing student weights in {prefix}")
+    if any(not files[name]["sha256"] for name in weights):
+        raise ValueError(f"Missing student weight hashes in {prefix}")
     return files
 
 
-def download_student(folder, base, prefix, info):
+def resolve_students(api, names, previous):
+    """Preflight private and public access before spending GPU time. Pin all downloads."""
+    cache, resolved = {}, {}
+    for name in names:
+        if name == "base":
+            continue
+        repo, revision, prefix = STUDENTS[name]
+        revision = revision or previous.get(name, {}).get("revision") or "main"
+        if (repo, revision) not in cache:
+            cache[repo, revision] = api.model_info(repo, revision=revision, files_metadata=True)
+        info = cache[repo, revision]
+        if revision == "main":
+            revision = info.sha
+        files = student_files(info, prefix, revision)
+        resolved[name] = dict(repo=repo, revision=revision, prefix=prefix, files=files)
+        print(f"Verified {name} at {repo}@{revision}/{prefix}", flush=True)
+    return resolved
+
+
+def download_student(folder, base, spec, token):
     from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer
 
-    files = student_files(info, prefix)
+    prefix, files = spec["prefix"], spec["files"]
     snapshot_download(
-        HUB,
-        revision=REVISION,
-        allow_patterns=[f"{prefix}/{k}" for k in files],
+        spec["repo"],
+        revision=spec["revision"],
+        allow_patterns=[f"{prefix}/{k}" if prefix else k for k in files],
         local_dir=folder,
-        token=False,
+        token=token,
         max_workers=3,
     )
     path = folder / prefix
@@ -107,7 +164,7 @@ def tasks(root, student, digest, smoke=False):
     return [
         (
             root / f"{student}-b{batch}-rep{rep}.json.gz",
-            dict(design=digest, student=student, batch=batch, repeat=rep, smoke=smoke),
+            dict(design=digest, student=student, batch=batch, repeat=rep, smoke=smoke, sweep=student in SWEEP),
         )
         for batch in range(1 if smoke else 8)
         for rep in range(2)
@@ -136,7 +193,7 @@ def process_batch(student, teachers, tokenizer, device, params, blocks, messages
         if not file.exists():
             gradients, masses, lengths = [], [], []
             for ids, length in generate(student, tokenizer, msg, device, seed, limit):
-                grad, mass = measure(student, teachers, params, ids, length)
+                grad, mass = measure(student, teachers, params, ids, length, sweep=identity["sweep"])
                 gradients.append(grad)
                 masses.append(mass)
                 lengths.append(length)
@@ -156,6 +213,7 @@ def process_batch(student, teachers, tokenizer, device, params, blocks, messages
             np.asarray(lengths).flatten(),
             blocks,
             group_seed(identity, 0),
+            sweep=identity["sweep"],
         )
     )
     metadata = dict(
@@ -224,12 +282,9 @@ def execute(jobs, paths, batches, limit, gpus, on_finished):
                 p.join()
 
 
-def recover(run_path, root, expected):
-    import wandb
-
+def recover(source, root, expected):
     from .phase1_stats import read_report
 
-    source = wandb.Api().run(run_path)
     for remote in source.files():
         if remote.name not in expected:
             continue
@@ -248,9 +303,7 @@ def archive(root, jobs):
     target = root.parent / "phase1-results.tar.gz"
     temp = target.with_suffix(".tmp")
     with tarfile.open(temp, "w:gz") as tar:
-        for path in [
-            root / name for name in ("design.json", "measurements.csv.gz", "summary.csv", "completed.json")
-        ] + [path for path, _ in jobs]:
+        for path in [root / name for name in ("design.json", *TABLES)] + [path for path, _ in jobs]:
             tar.add(path, arcname=f"phase1/{path.name}", recursive=False)
     temp.replace(target)
     print(f"Phase 1 complete. Download {target}", flush=True)
@@ -281,16 +334,25 @@ def run(args):
     indices = prompt_batches(messages, prompts("test"))
     batches = [[messages[i] for i in batch] for batch in indices]
     root = home / "study"
+    manifest = root / "design.json"
+    previous = json.loads(manifest.read_text()) if manifest.exists() else {}
+    if args.resume_run:
+        import wandb
+
+        source = wandb.Api().run(args.resume_run)
+        previous = previous or source.config
+    print("Checking Hugging Face access and checkpoint files...", flush=True)
+    token = os.environ.get("HF_TOKEN") or True
+    students = resolve_students(HfApi(token=token), args.students, previous.get("students", {}))
     design = dict(
-        version=1,
+        version=2,
         seed=SEED,
         dataset=HASHES,
         indices=indices,
         sources=SOURCES["3b"],
-        hub=HUB,
-        revision=REVISION,
-        students=STUDENTS,
-        objectives=objectives(),
+        students=students,
+        experiment_a=dict(checkpoints=args.students, objectives=objectives(False)),
+        experiment_b=dict(checkpoints=[s for s in args.students if s in SWEEP], objectives=objectives()),
         draws=DRAWS,
         rollouts=8,
         repeats=2,
@@ -301,23 +363,16 @@ def run(args):
         transformers=transformers.__version__,
     )
     digest = hashlib.sha256(json.dumps(design, sort_keys=True).encode()).hexdigest()
-    manifest = root / "design.json"
     if manifest.exists() and json.loads(manifest.read_text()) != json.loads(json.dumps(design)):
         raise ValueError("Incompatible Phase 1 directory. Select a new --output.")
     write_json(manifest, design)
     jobs = [job for name in args.students for job in tasks(root, name, digest)]
     if args.resume_run:
-        recover(args.resume_run, root, {p.name: t for p, t in jobs})
+        recover(source, root, {p.name: t for p, t in jobs})
     print("Restoring pinned base and specialists...", flush=True)
     paths = restore(home / "models", sources=SOURCES["3b"])
     os.environ.pop("HF_TOKEN", None)
     os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
-    info = None
-    if args.mode == "all" and any(STUDENTS[t["student"]] and not p.exists() for p, t in jobs):
-        info = HfApi(token=False).model_info(HUB, revision=REVISION, files_metadata=True)
-        for role in args.students:
-            if prefix := STUDENTS[role]:
-                student_files(info, prefix)
     smoke = tasks(home / "smoke", "base", digest, True)
     execute(smoke, dict(paths, student=paths["base"]), [batches[0][:2]], 32, gpus, read_report)
     for path, task in smoke:
@@ -334,7 +389,7 @@ def run(args):
             rid.write_text(uuid4().hex)
         tracking = wandb.init(
             project=os.getenv("WANDB_PROJECT", "c-mopd"),
-            name="phase1-3b",
+            name="phase1-3b-ab",
             group="phase1-3b",
             id=rid.read_text(),
             resume="allow",
@@ -363,14 +418,17 @@ def run(args):
                     publish(path, task)
             if all(p.exists() for p, _ in current):
                 continue
-            print(f"Starting {name} on {gpus} GPU(s)", flush=True)
-            student = paths["base"]
-            if prefix := STUDENTS[name]:
-                student = download_student(home / "students", student, prefix, info)
-            execute(current, dict(paths, student=student), batches, 1024, gpus, publish)
+            scope = "A+B, 14 objectives" if name in SWEEP else "A, 4 objectives"
+            print(f"Starting {name} ({scope}) on {gpus} GPU(s)", flush=True)
+            # Keep just one student export alongside the shared base and teachers.
+            with TemporaryDirectory(dir=home, prefix=f"{name}-") as folder:
+                student = paths["base"]
+                if name != "base":
+                    student = download_student(Path(folder), student, students[name], token)
+                execute(current, dict(paths, student=student), batches, 1024, gpus, publish)
         consolidate(root, jobs)
         if tracking:
-            for name in ("summary.csv", "measurements.csv.gz", "completed.json"):
+            for name in TABLES:
                 tracking.save(str(root / name), base_path=str(root), policy="now")
     except BaseException:
         if tracking:
@@ -396,8 +454,11 @@ def main():
     if args.mode == "plan":
         print("Frozen 3B, two seed-42 teachers. Eight 32-prompt batches x two draws x eight responses.")
         for name in args.students:
-            print(name, STUDENTS[name] or SOURCES["3b"]["base"])
-        print(f"{len(args.students) * 4096} generated responses, 14 objectives, no training.")
+            print("A+B" if name in SWEEP else "A  ", name, STUDENTS[name] or SOURCES["3b"]["base"])
+        count = len(args.students)
+        sweep = len(set(args.students).intersection(SWEEP))
+        print(f"A: {count} checkpoints x 4 objectives. B: {sweep} checkpoints x 14 objectives (4 shared).")
+        print(f"{count * 4096} generated responses, {count * 16} reports, no training.")
         return
     run(args)
 
