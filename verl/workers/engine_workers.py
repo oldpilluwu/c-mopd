@@ -418,6 +418,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
                 replay(self.engine, self.loss_fn, data)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
+            # Include teacher head recomputation during activation checkpoint backward.
+            if (profile := getattr(self.loss_fn, "teacher_profile", None)) is not None:
+                output["metrics"].update(profile.finish(self.engine.get_data_parallel_size()))
             # containing loss, model_output and metrics
             # for training, we only care about loss and metrics
         delta_time = timer.last

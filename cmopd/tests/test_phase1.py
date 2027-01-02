@@ -179,6 +179,9 @@ def test_pinned_root_and_nested_exports(tmp_path, monkeypatch):
     names = ["smopd-forward-42", "smopd-reverse-43", "pb-forward-42", "pb-reverse-43"]
     calls = []
     sha = "a" * 40
+    repo, pinned, folder = phase1.STUDENTS["smopd-forward-42"]
+    assert pinned == "42d8b8af9b13886cd828db03287ce7561973ac9c"
+    monkeypatch.setitem(phase1.STUDENTS, "smopd-forward-42", (repo, None, folder))
     files = ["config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors"]
 
     def model_info(repo, revision, files_metadata):

@@ -18,17 +18,21 @@ mode="${1:-plan}"
 case "$mode" in
     phase1) shift; exec bash cmopd/pod/phase1.sh "$@" ;;
     plan) exec python3 -m cmopd.two plan ;;
-    pb)
+    phase2|pb)
         shift
         case "${1:-plan}" in
-            plan|--help|-h) exec python3 -m cmopd.pb "$@" ;;
+            plan|--help|-h) exec python3 -m "cmopd.$mode" "$@" ;;
             launch|spot)
+                if [[ "$mode" == phase2 && "$1" == spot ]]; then
+                    echo "Use phase2 launch" >&2
+                    exit 2
+                fi
                 mode_name="$1"
                 shift
                 if [[ "$mode_name" == spot ]]; then
                     set -- --public-backup "$@"
                 fi
-                if [[ " $* " == *" --public-backup "* ]]; then
+                if [[ "$mode" == pb && " $* " == *" --public-backup "* ]]; then
                     echo "Public HF backup enabled. Save a separate strong password for all future pods."
                     require_secret PB_BACKUP_PASSWORD
                     [[ ${#PB_BACKUP_PASSWORD} -ge 16 ]] || { echo "Use at least 16 characters" >&2; exit 1; }
@@ -38,19 +42,19 @@ case "$mode" in
                     require_secret WANDB_API_KEY
                 fi
                 mkdir -p logs
-                nohup bash cmopd/pod/two.sh pb all "$@" </dev/null >>logs/pb.log 2>&1 &
-                echo "Started PB-MOPD launcher (PID $!). Follow with tail -f logs/pb.log"
+                nohup bash cmopd/pod/two.sh "$mode" all "$@" </dev/null >>"logs/$mode.log" 2>&1 &
+                echo "Started $mode launcher (PID $!). Follow with tail -f logs/$mode.log"
                 exit 0
                 ;;
             all|smoke)
                 mkdir -p logs
-                exec 9>logs/pb.lock
+                exec 9>"logs/$mode.lock"
                 if command -v flock >/dev/null && ! flock -n 9; then
-                    echo "Another PB-MOPD launcher is running." >&2
+                    echo "Another $mode launcher is running." >&2
                     exit 1
                 fi
                 ;;
-            *) echo "Use pb {plan|smoke|all|launch|spot}" >&2; exit 2 ;;
+            *) echo "Use $mode {plan|smoke|all|launch}" >&2; exit 2 ;;
         esac
         ;;
     extend)
@@ -70,7 +74,7 @@ case "$mode" in
         esac
         ;;
     restore|smoke|preflight|train|probe|eval|benchmarks|all) shift ;;
-    *) echo "Usage: bash cmopd/pod/two.sh {plan|phase1|pb|extend|scale3b|restore|smoke|preflight|train|probe|eval|benchmarks|all} [--no-wandb] [--output PATH]" >&2; exit 2 ;;
+    *) echo "Usage: bash cmopd/pod/two.sh {plan|phase1|phase2|pb|extend|scale3b|restore|smoke|preflight|train|probe|eval|benchmarks|all} [--no-wandb] [--output PATH]" >&2; exit 2 ;;
 esac
 export PATH="$PWD/.pod-tools/bin:$PATH"
 export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-500}"
@@ -100,7 +104,7 @@ if [[ ! -x .venv-bfcl/bin/python || ! -f .venv-bfcl/.two-ready ]]; then
     )
 fi
 
-if [[ "$mode" == extend || "$mode" == pb ]]; then
+if [[ "$mode" == extend || "$mode" == pb || "$mode" == phase2 ]]; then
     require_secret HF_TOKEN
     if [[ "$1" == all && " $* " != *" --no-wandb "* ]]; then
         require_secret WANDB_API_KEY
@@ -111,6 +115,11 @@ if [[ "$mode" == extend || "$mode" == pb ]]; then
         unset PB_BACKUP_PASSWORD
     fi
     source .venv/bin/activate
+    if [[ "$mode" == phase2 ]]; then
+        trap 'echo "Phase 2 exit code $?"' EXIT
+        python -u -m cmopd.phase2 "$@"
+        exit 0
+    fi
     exec python -u -m "cmopd.$mode" "$@"
 fi
 if [[ "$mode" == scale3b ]]; then

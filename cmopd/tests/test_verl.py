@@ -23,7 +23,7 @@ from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
-from cmopd.experiments import LOGIT_REVERSE, MATCHED_RUNS, PROMPT_RUNS, STUDENT_REVERSE_RUNS
+from cmopd.experiments import LOGIT_REVERSE, MATCHED_RUNS, PROMPT_RUNS, STUDENT_REVERSE_RUNS, TOP32_RUNS
 from cmopd.run import ROOT, RUNS, export_path, overrides, parse_args
 from cmopd.worker import ColocatedLoss
 from verl import DataProto
@@ -54,7 +54,9 @@ def test_specialist_and_anchor_advantages():
             assert out.batch["advantages"][2, 0] > 0
 
 
-@pytest.mark.parametrize("experiment", [RUNS[3], *MATCHED_RUNS, *STUDENT_REVERSE_RUNS, LOGIT_REVERSE, *PROMPT_RUNS])
+@pytest.mark.parametrize(
+    "experiment", [RUNS[3], *MATCHED_RUNS, *STUDENT_REVERSE_RUNS, LOGIT_REVERSE, *PROMPT_RUNS, *TOP32_RUNS]
+)
 def test_worker_backward(tmp_path, experiment):
     torch.set_num_threads(1)
     args = parse_args(["--output", str(tmp_path)])
@@ -89,7 +91,7 @@ def test_worker_backward(tmp_path, experiment):
         batch_size=[2],
     )
     tu.assign_non_tensor(data, dp_size=1, batch_num_tokens=3, global_batch_size=2)
-    if experiment in PROMPT_RUNS:
+    if experiment.schedule == "prompt_balanced":
         assert actor.cmopd["prompt_balanced"]
         data["cmopd_prompt"] = torch.tensor([[0, 0], [0, 1]])
     worker.assign_teachers(data, update=0, rank=0, world_size=1)

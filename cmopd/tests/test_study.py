@@ -66,7 +66,7 @@ def test_hydra_study():
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
 
-    assert len(RUNS) == 13 and len(FUSION_RUNS) == 4 and len(EXPERIMENTS) == 23
+    assert len(RUNS) == 13 and len(FUSION_RUNS) == 4 and len(EXPERIMENTS) == 25
     assert [r.name for r in RUNS if r.k is None] == [
         "smopd_forward_kl_full_vocab",
         "rollout_balanced_forward_kl_full_vocab",

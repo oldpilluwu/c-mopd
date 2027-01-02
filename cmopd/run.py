@@ -168,7 +168,11 @@ def overrides(run, args):
             params["prompt_balanced"] = True
         if getattr(args, "two_teacher", False):
             params["instrument"] = True
-            if needs_replay(run):
+            if getattr(args, "profile_teachers", False):
+                params["profile_dir"] = str(out / "profile")
+                opts["trainer.save_freq"] = args.steps
+                opts["trainer.test_freq"] = args.steps
+            elif needs_replay(run):
                 params["replay_dir"] = str(out / "replay")
         opts.update({f"+{actor}.cmopd.{k}": v for k, v in params.items()})
     return [f"{k}={json.dumps(v)}" for k, v in opts.items()]

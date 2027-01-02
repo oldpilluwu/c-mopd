@@ -57,7 +57,7 @@ def rescore(source, dest):
     return names
 
 
-def summary(args, names, benches):
+def summary(args, names, benches, *, contrasts=None):
     """Keep BFCL's weighted AST summary separate from prompt-level micro averages."""
     results = {}
     groups = {}
@@ -78,7 +78,7 @@ def summary(args, names, benches):
             writer.writerow([key, *[results[n][key] for n in names]])
     control, full, routed, fwd, rev = [r.name for r in TWO_TEACHER_RUNS]
     student_sim, student_routed = [r.name for r in STUDENT_REVERSE_RUNS]
-    contrasts = [
+    default_contrasts = [
         (PROMPT_RUNS[1].name, PROMPT_RUNS[0].name),
         (routed, full),
         (rev, fwd),
@@ -94,6 +94,8 @@ def summary(args, names, benches):
         (student_sim, control),
         (student_routed, control),
     ]
+    if contrasts is None:
+        contrasts = default_contrasts
     write_json(
         args.root / "paired.json",
         {f"{a}_minus_{b}": paired(groups[a], groups[b]) for a, b in contrasts if a in names and b in names},

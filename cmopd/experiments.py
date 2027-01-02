@@ -28,6 +28,7 @@ class Experiment:
     logit_fusion: bool = False
     combined_topk: bool = False  # Select after combining the full vocabulary.
     renormalize_both: bool = False
+    student_topk: bool = False
 
 
 RUNS = [
@@ -67,7 +68,13 @@ PROMPT_RUNS = (
     Experiment("prompt_balanced_forward_kl_full_vocab", schedule="prompt_balanced", k=None),
     Experiment("prompt_balanced_reverse_kl_top16", schedule="prompt_balanced", reverse=True, logit_fusion=True),
 )
-EXPERIMENTS = {run.name: run for run in (*RUNS, *FUSION_RUNS, *FULL_STEP_RUNS, *MATCHED_RUNS, *PROMPT_RUNS)}
+TOP32_RUNS = tuple(
+    Experiment(f"{schedule}_forward_kl_student_top32", schedule=schedule, k=32, student_topk=True)
+    for schedule in ("smopd", "prompt_balanced")
+)
+EXPERIMENTS = {
+    run.name: run for run in (*RUNS, *FUSION_RUNS, *FULL_STEP_RUNS, *MATCHED_RUNS, *PROMPT_RUNS, *TOP32_RUNS)
+}
 TWO_TEACHER_RUNS = (
     RUNS[2],
     EXPERIMENTS["smopd_forward_kl_full_vocab"],

@@ -15,6 +15,7 @@
 """Local frozen Qwen teachers. Only the student's response predictions carry gradients."""
 
 import math
+from contextlib import nullcontext
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
@@ -57,10 +58,25 @@ def matched_kl(student, teachers, experiment):
     return (source.exp() * (source - target)).sum(-1), teacher_mass, student_mass
 
 
+def student_forward_kl(student, teachers, k):
+    """Freeze the student's IDs, normalize each teacher there, then mix probabilities."""
+    if not k or not 1 <= k <= min(64, student.shape[-1]):
+        raise ValueError("Invalid student support")
+    with torch.no_grad():
+        # Match Phase 1's nested top-64 support, including its tie breaking.
+        ids = student.detach().topk(min(64, student.shape[-1])).indices[:, :k]
+        logs = [t.gather(-1, ids).float().log_softmax(-1) for t in teachers]
+        target = logs[0] if len(logs) == 1 else torch.logaddexp(*logs) - math.log(2)
+    pred = student.gather(-1, ids).float().log_softmax(-1)
+    return (target.exp() * (target - pred)).sum(-1)
+
+
 def divergence(student: torch.Tensor, teachers: list[torch.Tensor], experiment: Experiment) -> torch.Tensor:
     """Per-position KL. Inputs are raw [tokens, vocab] logits, evaluated at temperature one."""
     if len(teachers) not in (1, 2) or any(t.shape != student.shape for t in teachers):
         raise ValueError("Each teacher must match the student's token and vocabulary dimensions")
+    if experiment.student_topk:
+        return student_forward_kl(student, teachers, experiment.k)
     if experiment.renormalize_both:
         return matched_kl(student, teachers, experiment)[0]
     k = experiment.k
@@ -122,6 +138,7 @@ class LocalTeachers:
         self.models = [model.eval().requires_grad_(False) for model in models]
         self.experiment = experiment
         self.chunk_size = chunk_size
+        self.profile = None
 
     @classmethod
     def load(cls, paths, experiment, chunk_size, device):
@@ -147,8 +164,11 @@ class LocalTeachers:
         return torch.cat([row[pos] for row, pos in zip(hidden, positions, strict=True)])
 
     def _chunk(self, logits, teacher_ids, *states):
-        with torch.no_grad():
+        timer = self.profile.head(states) if self.profile is not None else nullcontext()
+        with torch.no_grad(), timer:
             targets = [self.models[i].lm_head(h) for i, h in zip(teacher_ids, states, strict=True)]
+        if self.profile is not None:
+            self.profile.logits(targets)
         if self.experiment.renormalize_both:
             return tuple(v.sum() for v in matched_kl(logits, targets, self.experiment))
         return divergence(logits, targets, self.experiment).sum()
@@ -175,7 +195,9 @@ class LocalTeachers:
                 continue
             selected = (ACCURACY, FORMAT) if route == BOTH else (route,)
             sequences, positions, packed = zip(*rows, strict=True)
-            states = [self._encode(self.models[i], sequences, positions) for i in selected]
+            timer = self.profile.encoder(sequences, positions, selected) if self.profile is not None else nullcontext()
+            with timer:
+                states = [self._encode(self.models[i], sequences, positions) for i in selected]
             indices = torch.cat(packed)
             # Retain hidden states, not teacher vocabulary tensors, for backward.
             # One index_select per group avoids a full packed-logit gradient per chunk.

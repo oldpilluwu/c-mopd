@@ -1,5 +1,7 @@
 # Colocated multi-teacher on-policy distillation
 
+[Phase 2 training and efficiency comparison of PB-MOPD and SMOPD on two B200s](PHASE2.md)
+
 [Phase 1 frozen 3B gradient experiments A and B on one H200 or two B200s](PHASE1.md)
 
 This study uses [verl at bb7ae42](https://github.com/verl-project/verl/tree/bb7ae42ac4a935d43973ac60b1470db97e08dc49) and the [SMOPD RLLA recipe](https://arxiv.org/html/2608.03092v2#A1). Run commands from the repository root. The new two-teacher study supports a single Linux node with four or eight visible H200s, a driver compatible with the locked CUDA stack, sufficient checkpoint space, and access to the Qwen model and ToolRL files or their local caches.

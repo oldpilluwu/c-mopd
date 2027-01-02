@@ -35,9 +35,9 @@ from .run import HASHES, prepare
 
 HUB = "oldpilluwu/c-mopd-pb-recovery-v1"
 REVISION = "6faaf5c4095c3eee294b36f97c8f58d1cc3e2e4c"
-# Standalone exports with known upload receipts. Resolve the other private seed-42
-# revisions once, before the first rollout, and keep them in the study design.
+# Standalone exports verified by upload receipts and the completed Phase 1 design.
 RECEIPTS = {
+    "smopd-forward-42": "42d8b8af9b13886cd828db03287ce7561973ac9c",
     "smopd-reverse-42": "a313ab8523096267004ad17ea9017ee3f0b77da8",
     "smopd-forward-43": "12396912a09b21ae0514144d971ce455829517a9",
     "smopd-reverse-43": "c9fc5fa1995488ff5d30d8d09e9931362f07c669",

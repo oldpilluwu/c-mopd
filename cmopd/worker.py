@@ -37,9 +37,18 @@ class ColocatedLoss:
             [params["accuracy_path"], params["format_path"]], self.experiment, params["chunk_size"], device
         )
 
+        self.teacher_profile = None
+        if params.get("profile_dir"):
+            from .teacher_profile import TeacherProfile
+
+            self.teacher_profile = TeacherProfile(params["profile_dir"], self.teachers.models)
+            self.teachers.profile = self.teacher_profile
+
     def assign_teachers(self, data, update: int, rank: int, world_size: int):
         # Tag each row before dynamic microbatch packing, not inside the microbatch.
         self.update = update
+        if getattr(self, "teacher_profile", None) is not None:
+            self.teacher_profile.start(update, rank)
         size = data.shape[0]
         if self.experiment.schedule == "prompt_balanced":
             if "cmopd_prompt" not in data:
@@ -61,7 +70,7 @@ class ColocatedLoss:
         anchor, metrics = self.anchor(model_output=model_output, data=data, dp_group=dp_group)
         routes = data["cmopd_route"]
         stats = {}
-        timed = self.instrument and logits.is_cuda
+        timed = self.instrument and logits.is_cuda and self.teacher_profile is None
         if timed:
             start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
             start.record()
