@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from .experiments import PROMPT_RUNS
 from .pb import SOURCES
+from .phase1_design import direction, objectives
 from .publish import MODEL_FILES
 from .restore import check_model, restore, write_json
 from .run import HASHES, prepare
@@ -38,23 +39,17 @@ REVISION = "6faaf5c4095c3eee294b36f97c8f58d1cc3e2e4c"
 # revisions once, before the first rollout, and keep them in the study design.
 RECEIPTS = {
     "smopd-reverse-42": "a313ab8523096267004ad17ea9017ee3f0b77da8",
-    "gdpo-43": "81ed045a69a60e2e58ace514efe0968764f1a8bc",
     "smopd-forward-43": "12396912a09b21ae0514144d971ce455829517a9",
-    "mopd-forward-43": "c5b82dae7c60f946fb7ae8fd25dfa961b33a9474",
-    "mopd-reverse-43": "80ef3abb095f1b5073475383606cfae3a90c3fe7",
     "smopd-reverse-43": "c9fc5fa1995488ff5d30d8d09e9931362f07c669",
 }
 EXPORTS = {
-    "gdpo": "baseline-balanced-gdpo",
     "smopd-forward": "smopd-forward-kl-full-vocab",
-    "mopd-forward": "rollout-balanced-forward-kl-full-vocab",
     "smopd-reverse": "smopd-logit-fusion-reverse-kl-top16",
-    "mopd-reverse": "rollout-balanced-reverse-kl-top16",
 }
 
 
 def catalog():
-    students = {"base": None}
+    students = {}
     for seed in (42, 43):
         for method, export in EXPORTS.items():
             name = f"{method}-{seed}"
@@ -73,21 +68,22 @@ STUDENTS = catalog()
 @dataclass(frozen=True)
 class Study:
     students: tuple[str, ...]
-    sweep: tuple[str, ...]
     repeats: int
 
 
 FOCUSED = Study(
-    students=("base", "gdpo-42", "smopd-forward-42", "mopd-forward-42", "pb-forward-42"),
-    sweep=("pb-forward-42",),
+    students=("smopd-forward-42", "pb-forward-42", "smopd-reverse-42", "pb-reverse-42"),
     repeats=1,
 )
-EXHAUSTIVE = Study(
-    students=tuple(STUDENTS),
-    sweep=("base", *(f"{m}-{d}-42" for d in ("forward", "reverse") for m in ("smopd", "mopd", "pb"))),
-    repeats=2,
+EXHAUSTIVE = Study(students=tuple(STUDENTS), repeats=2)
+TABLES = (
+    "measurements.csv.gz",
+    "summary.csv",
+    "experiment_a.csv",
+    "experiment_b.csv",
+    "pb_vs_smopd.csv",
+    "completed.json",
 )
-TABLES = ("measurements.csv.gz", "summary.csv", "experiment_a.csv", "experiment_b.csv", "completed.json")
 SEED = 20270102
 
 
@@ -121,8 +117,6 @@ def resolve_students(api, names, previous):
     """Preflight private and public access before spending GPU time. Pin all downloads."""
     cache, resolved = {}, {}
     for name in names:
-        if name == "base":
-            continue
         repo, revision, prefix = STUDENTS[name]
         revision = revision or previous.get(name, {}).get("revision") or "main"
         if (repo, revision) not in cache:
@@ -181,15 +175,14 @@ def prompt_batches(messages, test):
 
 def tasks(root, student, digest, smoke=False, *, study=FOCUSED):
     # Exercise both GPUs and the full loss set on the base smoke test.
-    if smoke:
-        study = EXHAUSTIVE
+    mode = "both" if smoke else direction(student)
     return [
         (
             root / f"{student}-b{batch}-rep{rep}.json.gz",
-            dict(design=digest, student=student, batch=batch, repeat=rep, smoke=smoke, sweep=student in study.sweep),
+            dict(design=digest, student=student, batch=batch, repeat=rep, smoke=smoke, direction=mode),
         )
         for batch in range(1 if smoke else 8)
-        for rep in range(study.repeats)
+        for rep in range(2 if smoke else study.repeats)
     ]
 
 
@@ -216,7 +209,7 @@ def process_batch(student, teachers, tokenizer, device, params, blocks, messages
         if not file.exists():
             gradients, masses, lengths = [], [], []
             for ids, length in generate(student, tokenizer, msg, device, seed, limit):
-                grad, mass = measure(student, teachers, params, ids, length, sweep=identity["sweep"])
+                grad, mass = measure(student, teachers, params, ids, length, direction=identity["direction"])
                 gradients.append(grad)
                 masses.append(mass)
                 lengths.append(length)
@@ -236,7 +229,7 @@ def process_batch(student, teachers, tokenizer, device, params, blocks, messages
             np.asarray(lengths).flatten(),
             blocks,
             group_seed(identity, 0),
-            sweep=identity["sweep"],
+            direction=identity["direction"],
         )
     )
     metadata = dict(
@@ -338,7 +331,6 @@ def run(args):
     import transformers
     from huggingface_hub import HfApi
 
-    from .phase1_loss import objectives
     from .phase1_stats import DRAWS, consolidate, read_report
 
     study = args.study
@@ -369,14 +361,14 @@ def run(args):
     token = os.environ.get("HF_TOKEN") or True
     students = resolve_students(HfApi(token=token), args.students, previous.get("students", {}))
     design = dict(
-        version=2,
+        version=3,
         seed=SEED,
         dataset=HASHES,
         indices=indices,
         sources=SOURCES["3b"],
         students=students,
-        experiment_a=dict(checkpoints=args.students, objectives=objectives(False)),
-        experiment_b=dict(checkpoints=[s for s in args.students if s in study.sweep], objectives=objectives()),
+        experiment_a={name: objectives(direction(name), core=True) for name in args.students},
+        experiment_b={name: objectives(direction(name)) for name in args.students},
         draws=DRAWS,
         rollouts=8,
         repeats=study.repeats,
@@ -442,13 +434,11 @@ def run(args):
                     publish(path, task)
             if all(p.exists() for p, _ in current):
                 continue
-            scope = "A+B, 14 objectives" if name in study.sweep else "A, 4 objectives"
+            scope = f"A+B, {len(design['experiment_b'][name])} {direction(name)} KL objectives"
             print(f"Starting {name} ({scope}) on {gpus} GPU(s)", flush=True)
             # Keep just one student export alongside the shared base and teachers.
             with TemporaryDirectory(dir=home, prefix=f"{name}-") as folder:
-                student = paths["base"]
-                if name != "base":
-                    student = download_student(Path(folder), student, students[name], token)
+                student = download_student(Path(folder), paths["base"], students[name], token)
                 execute(current, dict(paths, student=student), batches, 1024, gpus, publish)
         consolidate(root, jobs)
         if tracking:
@@ -468,7 +458,7 @@ def main():
     parser.add_argument("mode", choices=("plan", "smoke", "all"), nargs="?", default="plan")
     parser.add_argument("--students", nargs="+", choices=list(STUDENTS))
     parser.add_argument(
-        "--exhaustive", action="store_true", help="Restore the original 15-checkpoint, two-repeat design"
+        "--exhaustive", action="store_true", help="Run both seeds of SMOPD and PB-MOPD with two repeats"
     )
     parser.add_argument("--output", type=Path, default=Path("checkpoints/phase1"))
     parser.add_argument("--resume-run", metavar="ENTITY/PROJECT/RUN_ID")
@@ -481,19 +471,19 @@ def main():
     if args.mode == "smoke" and args.resume_run:
         parser.error("Recovery is for the full study only")
     count = len(args.students)
-    sweep = len(set(args.students).intersection(study.sweep))
+    settings = sum(len(objectives(direction(name))) for name in args.students)
     responses = 256 * study.repeats * 8
-    backwards = responses * (4 * count + 10 * sweep) * 3
+    backwards = responses * settings * 3
     if args.mode != "smoke":
         print(f"Frozen 3B, 256 unique prompts, {study.repeats} x 8 responses per prompt.")
-        print(f"A: {count} x 4 objectives. B: {sweep} x 14 objectives (4 shared).")
+        print(f"A: {count} x 2 core objectives. B: {settings} total checkpoint/objective pairs including A.")
         print(
             f"{count * responses} generated responses, {backwards} backward passes, "
             f"{count * 8 * study.repeats} reports, no training."
         )
     if args.mode == "plan":
         for name in args.students:
-            print("A+B" if name in study.sweep else "A  ", name, STUDENTS[name] or SOURCES["3b"]["base"])
+            print(name, ", ".join(objectives(direction(name))))
         return
     run(args)
 

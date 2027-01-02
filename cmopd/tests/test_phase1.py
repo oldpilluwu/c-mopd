@@ -61,7 +61,8 @@ def test_all_reference_gradients():
                 q = (a.gather(-1, ids).softmax(-1) + b.gather(-1, ids).softmax(-1)) / 2
                 expected = torch.nn.functional.kl_div(p.gather(-1, ids).log_softmax(-1), q, reduction="sum")
                 torch.testing.assert_close(terms[-1], expected)
-    assert names == loss.objectives() and len(names) == 14
+    assert names == loss.objectives() and len(names) == 11
+    assert not any(name.endswith("_8") for name in names)
 
 
 def test_exhaustive_assignments_and_redraw_error():
@@ -98,53 +99,52 @@ def test_panels_and_design():
         main, *parts = [idx for _, n, _, idx in panels if n == r]
         assert len(main) == r * 32 and all(len(x) == 64 for x in parts)
         np.testing.assert_array_equal(np.concatenate(parts), main)
-    assert len(set(phase1.STUDENTS.values())) == 15
-    assert set(phase1.EXHAUSTIVE.sweep) == {"base"} | {
-        f"{m}-{d}-42" for m in ("smopd", "mopd", "pb") for d in ("forward", "reverse")
-    }
+    assert len(set(phase1.STUDENTS.values())) == 8
+    assert all(name.startswith(("smopd-", "pb-")) for name in phase1.STUDENTS)
     jobs = [
         job for role in phase1.STUDENTS for job in phase1.tasks(Path("study"), role, "test", study=phase1.EXHAUSTIVE)
     ]
-    assert len(jobs) == len({p for p, _ in jobs}) == 240
-    assert sum(t["sweep"] for _, t in jobs) == 7 * 16
+    assert len(jobs) == len({p for p, _ in jobs}) == 128
     for seed in (42, 43):
         assert "logit-fusion-reverse-kl-top16" in phase1.STUDENTS[f"smopd-reverse-{seed}"][0]
 
 
 def test_focused_study_preserves_prompt_coverage_and_first_draw(tmp_path):
-    assert phase1.FOCUSED.students == ("base", "gdpo-42", "smopd-forward-42", "mopd-forward-42", "pb-forward-42")
-    assert phase1.FOCUSED.sweep == ("pb-forward-42",)
+    assert phase1.FOCUSED.students == ("smopd-forward-42", "pb-forward-42", "smopd-reverse-42", "pb-reverse-42")
     passes = 0
     for role in phase1.FOCUSED.students:
         current = phase1.tasks(tmp_path, role, "test")
         original = phase1.tasks(tmp_path, role, "test", study=phase1.EXHAUSTIVE)
         assert len(current) == 8
         assert [t["batch"] for _, t in current] == list(range(8))
-        assert all(t["sweep"] == (role == "pb-forward-42") for _, t in current)
+        assert all(t["direction"] == role.split("-")[1] for _, t in current)
         seeds = [phase1.group_seed(t, i) for _, t in current for i in range(32)]
         assert len(set(seeds)) == 256
         assert seeds == [phase1.group_seed(t, i) for _, t in original if t["repeat"] == 0 for i in range(32)]
-        passes += sum(32 * 8 * 3 * len(loss.objectives(t["sweep"])) for _, t in current)
-    assert passes == 184320
+        passes += sum(32 * 8 * 3 * len(loss.objectives(t["direction"])) for _, t in current)
+    assert passes == 135168
     smoke = phase1.tasks(tmp_path, "base", "test", smoke=True)
-    assert len(smoke) == 2 and all(t["sweep"] for _, t in smoke)
+    assert len(smoke) == 2 and all(t["direction"] == "both" for _, t in smoke)
 
 
-def test_core_matches_sweep_with_ties():
+@pytest.mark.parametrize(("mode", "count"), [("forward", 7), ("reverse", 4)])
+def test_direction_matches_combined_with_ties(mode, count):
     torch.manual_seed(12)
     pred = torch.zeros(3, 81, requires_grad=True)
     a, b = torch.randn_like(pred), torch.randn_like(pred)
 
-    def gradients(sweep):
+    def gradients(direction):
         return {
             name: ([torch.autograd.grad(t, pred, retain_graph=True)[0] for t in terms], mass)
-            for name, terms, mass in loss.losses(pred, a, b, sweep=sweep)
+            for name, terms, mass in loss.losses(pred, a, b, direction=direction)
         }
 
-    core, sweep = gradients(False), gradients(True)
-    assert list(core) == loss.objectives(False) and len(core) == 4
-    for name in core:
-        torch.testing.assert_close(core[name], sweep[name], rtol=0, atol=0)
+    selected, combined = gradients(mode), gradients("both")
+    assert list(selected) == loss.objectives(mode) and len(selected) == count
+    assert loss.objectives(mode, core=True) == [mode + "_full", mode + "_student_16"]
+    for name in selected:
+        assert name.startswith(mode)
+        torch.testing.assert_close(selected[name], combined[name], rtol=0, atol=0)
 
 
 def test_student_filter():
@@ -176,7 +176,7 @@ def test_student_filter():
 
 
 def test_pinned_root_and_nested_exports(tmp_path, monkeypatch):
-    names = ["base", "gdpo-42", "smopd-reverse-43", "pb-forward-42", "pb-reverse-43"]
+    names = ["smopd-forward-42", "smopd-reverse-43", "pb-forward-42", "pb-reverse-43"]
     calls = []
     sha = "a" * 40
     files = ["config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors"]
@@ -197,7 +197,7 @@ def test_pinned_root_and_nested_exports(tmp_path, monkeypatch):
     api = SimpleNamespace(model_info=model_info)
     specs = phase1.resolve_students(api, names, {})
     assert len(calls) == 3 and calls[0][1] == "main"
-    assert specs["gdpo-42"]["revision"] == sha
+    assert specs["smopd-forward-42"]["revision"] == sha
     assert all(set(spec["files"]) == set(files) for spec in specs.values())
     assert phase1.resolve_students(api, names, specs) == specs
     assert calls[3][1] == sha
@@ -207,13 +207,13 @@ def test_pinned_root_and_nested_exports(tmp_path, monkeypatch):
         phase1.student_files(info, "", sha)
 
     def download(repo, *, revision, allow_patterns, token, **kw):
-        assert repo == specs["gdpo-42"]["repo"] and revision == sha
+        assert repo == specs["smopd-forward-42"]["repo"] and revision == sha
         assert token == "test-token" and set(allow_patterns) == set(files)
         raise RuntimeError("download reached")
 
     monkeypatch.setattr("huggingface_hub.snapshot_download", download)
     with pytest.raises(RuntimeError, match="download reached"):
-        phase1.download_student(tmp_path, tmp_path, specs["gdpo-42"], "test-token")
+        phase1.download_student(tmp_path, tmp_path, specs["smopd-forward-42"], "test-token")
 
 
 @pytest.mark.parametrize("world", [1, 2])
@@ -225,7 +225,7 @@ def test_scheduling_resume(tmp_path, monkeypatch, world):
         assert nprocs == args[0] == world
         for i in range(nprocs):
             for p, t in args[1][i::nprocs]:
-                stats.save_report(p, t, [dict(v=1)] * (22 * 14 * 6))
+                stats.save_report(p, t, [dict(v=1)] * (22 * 7 * 6))
                 seen.append(phase1.group_seed(t, 0))
         return SimpleNamespace(join=lambda timeout: True, processes=[])
 
@@ -237,7 +237,7 @@ def test_scheduling_resume(tmp_path, monkeypatch, world):
         stats.read_report(jobs[0][0], dict(jobs[0][1], batch=7))
 
 
-@pytest.mark.parametrize(("name", "n"), [("base", 14), ("gdpo-43", 4)])
+@pytest.mark.parametrize(("name", "n"), [("base", 11), ("pb-forward-42", 7), ("smopd-reverse-42", 4)])
 def test_real_qwen_group_and_reporting(tmp_path, name, n):
     from transformers import Qwen2Config, Qwen2ForCausalLM
     from transformers.tokenization_utils_base import BatchEncoding
@@ -265,6 +265,8 @@ def test_real_qwen_group_and_reporting(tmp_path, name, n):
     assert len(params) == 13
     jobs = phase1.tasks(tmp_path, name, "test", True)[:1]
     path, identity = jobs[0]
+    if name != "base":
+        identity["direction"] = phase1.direction(name)
     phase1.process_batch(student, [a, b], tokenizer, "cpu", params, blocks, [[], []], path, identity, 2)
     rows = stats.read_report(path, identity)
     assert len(rows) == 3 * n * 5 * 6
@@ -278,17 +280,19 @@ def test_real_qwen_group_and_reporting(tmp_path, name, n):
     (tmp_path / "design.json").write_text("{}")
     phase1.archive(tmp_path, jobs)
     with tarfile.open(tmp_path.parent / "phase1-results.tar.gz") as result:
-        assert len(result.getnames()) == 7
+        assert len(result.getnames()) == 8
         assert all("partial" not in item for item in result.getnames())
 
 
 def test_study_size_and_recovery(tmp_path):
     rng = np.random.default_rng(18)
-    g = rng.normal(size=(256, 14, 3, 8))
-    masses = np.ones((256, 14, 2))
+    g = rng.normal(size=(256, 7, 3, 8))
+    masses = np.ones((256, 7, 2))
     lengths = np.ones(256, dtype=int)
-    stats_rows = list(stats.analyze(g, masses, lengths, dict(early=2, middle=2, late=2, final=2), 123))
-    assert len(stats_rows) == 1848
+    stats_rows = list(
+        stats.analyze(g, masses, lengths, dict(early=2, middle=2, late=2, final=2), 123, direction="forward")
+    )
+    assert len(stats_rows) == 924
     path, task = phase1.tasks(tmp_path, "pb-forward-42", "test")[0]
     source = tmp_path / "source" / path.name
     stats.save_report(source, task, stats_rows)
@@ -307,18 +311,30 @@ def test_study_size_and_recovery(tmp_path):
     assert not path.exists()
     phase1.recover(run, tmp_path, {path.name: task})
     assert stats.read_report(path, task) == stats_rows
-    other, core = phase1.tasks(tmp_path, "gdpo-42", "test")[0]
-    stats.save_report(other, core, [row for row in stats_rows if row["objective"] in loss.objectives(False)])
-    stats.consolidate(tmp_path, [(path, task), (other, core)])
+    other, task2 = phase1.tasks(tmp_path, "smopd-forward-42", "test")[0]
+    stats.save_report(other, task2, stats_rows)
+    stats.consolidate(tmp_path, [(path, task), (other, task2)])
     assert json.loads((tmp_path / "completed.json").read_text()) == {
         "reports": 2,
-        "summary_rows": 1512 + 432,
-        "experiment_rows": {"a": 864, "b": 1512},
+        "summary_rows": 1512,
+        "experiment_rows": {"a": 432, "b": 252},
     }
     with (tmp_path / "experiment_a.csv").open() as a, (tmp_path / "experiment_b.csv").open() as b:
         rows_a, rows_b = list(csv.DictReader(a)), list(csv.DictReader(b))
-    assert {x["student"] for x in rows_b} == {"pb-forward-42"}
-    assert {x["objective"] for x in rows_a} == set(loss.objectives(False))
-    assert [x for x in rows_a if x["student"] == "pb-forward-42"] == [
-        x for x in rows_b if x["objective"] in loss.objectives(False)
+    assert {x["student"] for x in rows_b} == {"pb-forward-42", "smopd-forward-42"}
+    assert {x["objective"] for x in rows_a} == set(loss.objectives("forward", core=True))
+    assert {x["route"] for x in rows_b} == {"prompt"}
+    assert [x for x in rows_a if x["route"] == "prompt"] == [
+        x for x in rows_b if x["objective"] in loss.objectives("forward", core=True)
     ]
+    with (tmp_path / "pb_vs_smopd.csv").open() as f:
+        pairs = list(csv.DictReader(f))
+    assert len(pairs) == 14
+    assert {x["checkpoint"] for x in pairs} == {"smopd-forward-42", "pb-forward-42"}
+    for x in pairs:
+        assert float(x["pb_minus_smopd_mse"]) == pytest.approx(
+            float(x["pb_mse_to_full"]) - float(x["smopd_mse_to_full"])
+        )
+        assert float(x["pb_mse_to_matched_smopd"]) == pytest.approx(float(x["pb_variance"]) + float(x["pb_bias_sq"]))
+        if x["objective"] == "forward_full":
+            assert float(x["smopd_mse_to_full"]) == 0

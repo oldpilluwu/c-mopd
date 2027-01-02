@@ -23,7 +23,7 @@ from statistics import mean
 
 import numpy as np
 
-from .phase1_loss import objectives
+from .phase1_design import objectives
 from .restore import write_json
 
 DRAWS = 128
@@ -125,9 +125,9 @@ def diagnostics(g, full, design):
         )
 
 
-def analyze(gradients, masses, lengths, blocks, seed, *, sweep=True):
+def analyze(gradients, masses, lengths, blocks, seed, *, direction="both"):
     """Evaluate the selected objectives on one common set of responses."""
-    names = objectives(sweep)
+    names = objectives(direction)
     n = len(lengths)
     if gradients.shape != (n, len(names), 3, sum(blocks.values())) or masses.shape != (n, len(names), 2):
         raise ValueError("Incomplete probe gradients")
@@ -145,7 +145,7 @@ def analyze(gradients, masses, lengths, blocks, seed, *, sweep=True):
         token_count = int(lens.sum())
         for j, name in enumerate(names):
             values = gradients[idx, j].astype(float) / token_count
-            full = gradients[idx, int(name.startswith("reverse")), 2].sum(0, dtype=float) / token_count
+            full = gradients[idx, names.index(name.split("_")[0] + "_full"), 2].sum(0, dtype=float) / token_count
             mass = masses[idx, j].sum(0, dtype=float) / token_count
             for section, s in sections.items():
                 if panel == "fixed_64" and section != "all":
@@ -175,10 +175,53 @@ def save_report(path, identity, rows, metadata=None):
 def read_report(path, identity):
     with gzip.open(path, "rt") as f:
         report = json.load(f)
-    expected = (15 if identity["smoke"] else 22) * len(objectives(identity["sweep"])) * 6
+    expected = (15 if identity["smoke"] else 22) * len(objectives(identity["direction"])) * 6
     if report["identity"] != identity or len(report["rows"]) != expected:
         raise ValueError(f"Mismatched report {path}")
     return report["rows"]
+
+
+def compare_estimators(root, groups):
+    """Compare both gradient estimators at the very same weights, prefixes and token support."""
+    fields = [
+        "checkpoint",
+        "objective",
+        "batches",
+        "smopd_mse_to_full",
+        "pb_mse_to_full",
+        "pb_minus_smopd_mse",
+        "gap_se",
+        "pb_mse_to_matched_smopd",
+        "pb_variance",
+        "pb_bias_sq",
+    ]
+    with (root / "pb_vs_smopd.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for key, batches in sorted(groups.items()):
+            checkpoint, panel, responses, objective, section, route = key
+            if (panel, responses, section, route) != ("fixed_prompts", 8, "all", "prompt"):
+                continue
+            # Each batch supplies one paired observation, even with multiple sampling repeats.
+            gaps = [mean(r["full_mse"] - r["truncation_sq"] for r in group) for group in batches.values()]
+
+            def average(metric, batches=batches):
+                return mean(mean(r[metric] for r in group) for group in batches.values())
+
+            writer.writerow(
+                dict(
+                    checkpoint=checkpoint,
+                    objective=objective,
+                    batches=len(batches),
+                    smopd_mse_to_full=average("truncation_sq"),
+                    pb_mse_to_full=average("full_mse"),
+                    pb_minus_smopd_mse=mean(gaps),
+                    gap_se=np.std(gaps, ddof=1) / np.sqrt(len(gaps)) if len(gaps) > 1 else None,
+                    pb_mse_to_matched_smopd=average("matched_mse"),
+                    pb_variance=average("variance"),
+                    pb_bias_sq=average("matched_bias_sq"),
+                )
+            )
 
 
 def consolidate(root, tasks):
@@ -237,9 +280,9 @@ def consolidate(root, tasks):
                     gap_se=np.std(gaps, ddof=1) / np.sqrt(len(gaps)) if len(gaps) > 1 else None,
                 )
             )
-    # A and B share the four core measurements on each sweep checkpoint.
-    sweep = {t["student"] for _, t in tasks if t["sweep"]}
-    core = set(objectives(False))
+    compare_estimators(root, groups)
+    # Both experiments reuse full KL and student top-16 in each checkpoint's training direction.
+    core = set(objectives(core=True))
     counts = {"a": 0, "b": 0}
     for experiment in counts:
         with (
@@ -250,7 +293,7 @@ def consolidate(root, tasks):
             writer = csv.DictWriter(target, fieldnames=reader.fieldnames)
             writer.writeheader()
             for row in reader:
-                include = row["objective"] in core if experiment == "a" else row["student"] in sweep
+                include = row["objective"] in core if experiment == "a" else row["route"] == "prompt"
                 if include:
                     writer.writerow(row)
                     counts[experiment] += 1
