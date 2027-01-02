@@ -21,6 +21,7 @@ import os
 import random
 import tarfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -67,7 +68,25 @@ def catalog():
 
 
 STUDENTS = catalog()
-SWEEP = ("base", *(f"{m}-{d}-42" for d in ("forward", "reverse") for m in ("smopd", "mopd", "pb")))
+
+
+@dataclass(frozen=True)
+class Study:
+    students: tuple[str, ...]
+    sweep: tuple[str, ...]
+    repeats: int
+
+
+FOCUSED = Study(
+    students=("base", "gdpo-42", "smopd-forward-42", "mopd-forward-42", "pb-forward-42"),
+    sweep=("pb-forward-42",),
+    repeats=1,
+)
+EXHAUSTIVE = Study(
+    students=tuple(STUDENTS),
+    sweep=("base", *(f"{m}-{d}-42" for d in ("forward", "reverse") for m in ("smopd", "mopd", "pb"))),
+    repeats=2,
+)
 TABLES = ("measurements.csv.gz", "summary.csv", "experiment_a.csv", "experiment_b.csv", "completed.json")
 SEED = 20270102
 
@@ -160,18 +179,22 @@ def prompt_batches(messages, test):
     return [selected[i : i + 32] for i in range(0, 256, 32)]
 
 
-def tasks(root, student, digest, smoke=False):
+def tasks(root, student, digest, smoke=False, *, study=FOCUSED):
+    # Exercise both GPUs and the full loss set on the base smoke test.
+    if smoke:
+        study = EXHAUSTIVE
     return [
         (
             root / f"{student}-b{batch}-rep{rep}.json.gz",
-            dict(design=digest, student=student, batch=batch, repeat=rep, smoke=smoke, sweep=student in SWEEP),
+            dict(design=digest, student=student, batch=batch, repeat=rep, smoke=smoke, sweep=student in study.sweep),
         )
         for batch in range(1 if smoke else 8)
-        for rep in range(2)
+        for rep in range(study.repeats)
     ]
 
 
 def group_seed(task, index):
+    # Preserve the original first draw even when dropping the second one.
     return SEED + ((task["batch"] * 2 + task["repeat"]) * 32 + index) * 100
 
 
@@ -318,6 +341,7 @@ def run(args):
     from .phase1_loss import objectives
     from .phase1_stats import DRAWS, consolidate, read_report
 
+    study = args.study
     gpus = torch.cuda.device_count()
     if gpus not in (1, 2):
         raise SystemExit(f"Expose one or two GPUs via CUDA_VISIBLE_DEVICES, found {gpus}")
@@ -352,10 +376,10 @@ def run(args):
         sources=SOURCES["3b"],
         students=students,
         experiment_a=dict(checkpoints=args.students, objectives=objectives(False)),
-        experiment_b=dict(checkpoints=[s for s in args.students if s in SWEEP], objectives=objectives()),
+        experiment_b=dict(checkpoints=[s for s in args.students if s in study.sweep], objectives=objectives()),
         draws=DRAWS,
         rollouts=8,
-        repeats=2,
+        repeats=study.repeats,
         max_tokens=1024,
         generation=dict(temperature=1.0, top_p=1.0, top_k=0, repetition_penalty=1.0),
         parameters=dict(final="final_norm", early=[0, 1], middle=[18, 19], late=[34, 35]),
@@ -366,7 +390,8 @@ def run(args):
     if manifest.exists() and json.loads(manifest.read_text()) != json.loads(json.dumps(design)):
         raise ValueError("Incompatible Phase 1 directory. Select a new --output.")
     write_json(manifest, design)
-    jobs = [job for name in args.students for job in tasks(root, name, digest)]
+    scheduled = {name: tasks(root, name, digest, study=study) for name in args.students}
+    jobs = [job for group in scheduled.values() for job in group]
     if args.resume_run:
         recover(source, root, {p.name: t for p, t in jobs})
     print("Restoring pinned base and specialists...", flush=True)
@@ -411,14 +436,13 @@ def run(args):
             tracking.log(dict(metrics, batch=task["batch"], repeat=task["repeat"]))
 
     try:
-        for name in args.students:
-            current = tasks(root, name, digest)
+        for name, current in scheduled.items():
             for path, task in current:
                 if path.exists():
                     publish(path, task)
             if all(p.exists() for p, _ in current):
                 continue
-            scope = "A+B, 14 objectives" if name in SWEEP else "A, 4 objectives"
+            scope = "A+B, 14 objectives" if name in study.sweep else "A, 4 objectives"
             print(f"Starting {name} ({scope}) on {gpus} GPU(s)", flush=True)
             # Keep just one student export alongside the shared base and teachers.
             with TemporaryDirectory(dir=home, prefix=f"{name}-") as folder:
@@ -442,23 +466,34 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("plan", "smoke", "all"), nargs="?", default="plan")
-    parser.add_argument("--students", nargs="+", choices=list(STUDENTS), default=list(STUDENTS))
+    parser.add_argument("--students", nargs="+", choices=list(STUDENTS))
+    parser.add_argument(
+        "--exhaustive", action="store_true", help="Restore the original 15-checkpoint, two-repeat design"
+    )
     parser.add_argument("--output", type=Path, default=Path("checkpoints/phase1"))
     parser.add_argument("--resume-run", metavar="ENTITY/PROJECT/RUN_ID")
     parser.add_argument("--no-wandb", action="store_true")
     args = parser.parse_args()
+    study = args.study = EXHAUSTIVE if args.exhaustive else FOCUSED
+    args.students = args.students or list(study.students)
     if len(set(args.students)) != len(args.students):
         parser.error("Duplicate students")
     if args.mode == "smoke" and args.resume_run:
         parser.error("Recovery is for the full study only")
+    count = len(args.students)
+    sweep = len(set(args.students).intersection(study.sweep))
+    responses = 256 * study.repeats * 8
+    backwards = responses * (4 * count + 10 * sweep) * 3
+    if args.mode != "smoke":
+        print(f"Frozen 3B, 256 unique prompts, {study.repeats} x 8 responses per prompt.")
+        print(f"A: {count} x 4 objectives. B: {sweep} x 14 objectives (4 shared).")
+        print(
+            f"{count * responses} generated responses, {backwards} backward passes, "
+            f"{count * 8 * study.repeats} reports, no training."
+        )
     if args.mode == "plan":
-        print("Frozen 3B, two seed-42 teachers. Eight 32-prompt batches x two draws x eight responses.")
         for name in args.students:
-            print("A+B" if name in SWEEP else "A  ", name, STUDENTS[name] or SOURCES["3b"]["base"])
-        count = len(args.students)
-        sweep = len(set(args.students).intersection(SWEEP))
-        print(f"A: {count} checkpoints x 4 objectives. B: {sweep} checkpoints x 14 objectives (4 shared).")
-        print(f"{count * 4096} generated responses, {count * 16} reports, no training.")
+            print("A+B" if name in study.sweep else "A  ", name, STUDENTS[name] or SOURCES["3b"]["base"])
         return
     run(args)
 

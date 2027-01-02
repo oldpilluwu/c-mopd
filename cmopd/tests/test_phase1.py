@@ -99,14 +99,35 @@ def test_panels_and_design():
         assert len(main) == r * 32 and all(len(x) == 64 for x in parts)
         np.testing.assert_array_equal(np.concatenate(parts), main)
     assert len(set(phase1.STUDENTS.values())) == 15
-    assert set(phase1.SWEEP) == {"base"} | {
+    assert set(phase1.EXHAUSTIVE.sweep) == {"base"} | {
         f"{m}-{d}-42" for m in ("smopd", "mopd", "pb") for d in ("forward", "reverse")
     }
-    jobs = [job for role in phase1.STUDENTS for job in phase1.tasks(Path("study"), role, "test")]
+    jobs = [
+        job for role in phase1.STUDENTS for job in phase1.tasks(Path("study"), role, "test", study=phase1.EXHAUSTIVE)
+    ]
     assert len(jobs) == len({p for p, _ in jobs}) == 240
     assert sum(t["sweep"] for _, t in jobs) == 7 * 16
     for seed in (42, 43):
         assert "logit-fusion-reverse-kl-top16" in phase1.STUDENTS[f"smopd-reverse-{seed}"][0]
+
+
+def test_focused_study_preserves_prompt_coverage_and_first_draw(tmp_path):
+    assert phase1.FOCUSED.students == ("base", "gdpo-42", "smopd-forward-42", "mopd-forward-42", "pb-forward-42")
+    assert phase1.FOCUSED.sweep == ("pb-forward-42",)
+    passes = 0
+    for role in phase1.FOCUSED.students:
+        current = phase1.tasks(tmp_path, role, "test")
+        original = phase1.tasks(tmp_path, role, "test", study=phase1.EXHAUSTIVE)
+        assert len(current) == 8
+        assert [t["batch"] for _, t in current] == list(range(8))
+        assert all(t["sweep"] == (role == "pb-forward-42") for _, t in current)
+        seeds = [phase1.group_seed(t, i) for _, t in current for i in range(32)]
+        assert len(set(seeds)) == 256
+        assert seeds == [phase1.group_seed(t, i) for _, t in original if t["repeat"] == 0 for i in range(32)]
+        passes += sum(32 * 8 * 3 * len(loss.objectives(t["sweep"])) for _, t in current)
+    assert passes == 184320
+    smoke = phase1.tasks(tmp_path, "base", "test", smoke=True)
+    assert len(smoke) == 2 and all(t["sweep"] for _, t in smoke)
 
 
 def test_core_matches_sweep_with_ties():
@@ -197,7 +218,7 @@ def test_pinned_root_and_nested_exports(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("world", [1, 2])
 def test_scheduling_resume(tmp_path, monkeypatch, world):
-    jobs = phase1.tasks(tmp_path, "base", "hash")
+    jobs = phase1.tasks(tmp_path, "pb-forward-42", "hash")
     seen = []
 
     def spawn(worker, args, nprocs, join):
@@ -211,7 +232,7 @@ def test_scheduling_resume(tmp_path, monkeypatch, world):
     monkeypatch.setattr(torch.multiprocessing, "spawn", spawn)
     for _ in range(2):
         phase1.execute(jobs, {}, [], 1, world, stats.read_report)
-    assert len(seen) == len(set(seen)) == 16
+    assert len(seen) == len(set(seen)) == 8
     with pytest.raises(ValueError):
         stats.read_report(jobs[0][0], dict(jobs[0][1], batch=7))
 
@@ -268,7 +289,7 @@ def test_study_size_and_recovery(tmp_path):
     lengths = np.ones(256, dtype=int)
     stats_rows = list(stats.analyze(g, masses, lengths, dict(early=2, middle=2, late=2, final=2), 123))
     assert len(stats_rows) == 1848
-    path, task = phase1.tasks(tmp_path, "base", "test")[0]
+    path, task = phase1.tasks(tmp_path, "pb-forward-42", "test")[0]
     source = tmp_path / "source" / path.name
     stats.save_report(source, task, stats_rows)
 
@@ -296,8 +317,8 @@ def test_study_size_and_recovery(tmp_path):
     }
     with (tmp_path / "experiment_a.csv").open() as a, (tmp_path / "experiment_b.csv").open() as b:
         rows_a, rows_b = list(csv.DictReader(a)), list(csv.DictReader(b))
-    assert {x["student"] for x in rows_b} == {"base"}
+    assert {x["student"] for x in rows_b} == {"pb-forward-42"}
     assert {x["objective"] for x in rows_a} == set(loss.objectives(False))
-    assert [x for x in rows_a if x["student"] == "base"] == [
+    assert [x for x in rows_a if x["student"] == "pb-forward-42"] == [
         x for x in rows_b if x["objective"] in loss.objectives(False)
     ]
